@@ -20,7 +20,6 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import List, Tuple
 
 import numpy as np
 from numpy.typing import NDArray
@@ -68,7 +67,7 @@ class PullRecommendation:
     expected_info_gain: float = 0.0
     remaining_uncertainty: float = 0.0
     throttle_pct: float = 0.0
-    alternatives: List["PullRecommendation"] = field(default_factory=list)
+    alternatives: list["PullRecommendation"] = field(default_factory=list)
 
 
 @dataclass
@@ -117,8 +116,8 @@ class PullAdvisor:
     ):
         self.surrogate = surrogate
         self.constraints = constraints
-        self.pull_history: List[PullRecommendation] = []
-        self._vetoed_points: List[Tuple[float, float, str]] = []
+        self.pull_history: list[PullRecommendation] = []
+        self._vetoed_points: list[tuple[float, float, str]] = []
 
     # ------------------------------------------------------------------
     # Next pull suggestion
@@ -179,7 +178,7 @@ class PullAdvisor:
     # ------------------------------------------------------------------
     # Pull sequence (non-adaptive initial plan)
     # ------------------------------------------------------------------
-    def suggest_pull_sequence(self, max_pulls: int = 15) -> List[PullRecommendation]:
+    def suggest_pull_sequence(self, max_pulls: int = 15) -> list[PullRecommendation]:
         """
         Pre-plan a full test sequence (greedy, non-adaptive).
 
@@ -192,7 +191,7 @@ class PullAdvisor:
         Returns:
             Ordered list of PullRecommendation
         """
-        sequence: List[PullRecommendation] = []
+        sequence: list[PullRecommendation] = []
 
         # Phase 1: WOT sweep across safe RPM range
         wot_rpms = [
@@ -430,13 +429,13 @@ class PullAdvisor:
         self,
         masked: NDArray[np.float64],
         top_n: int = 3,
-    ) -> List[PullRecommendation]:
+    ) -> list[PullRecommendation]:
         """Find top-N alternative points (excluding the best)."""
         flat = masked.flatten()
         # Get indices of top values
         top_indices = np.argsort(-flat, kind="stable")[1 : top_n + 1]
 
-        alts: List[PullRecommendation] = []
+        alts: list[PullRecommendation] = []
         for flat_idx in top_indices:
             if flat[flat_idx] <= 0:
                 break

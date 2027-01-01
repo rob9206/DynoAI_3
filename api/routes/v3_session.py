@@ -400,7 +400,6 @@ def auto_simulate(session_id: str):
     mode = data.get("mode", "realistic")
     max_pulls = min(data.get("max_pulls", 25), 50)  # cap at 50
 
-    from api.services.v3_session_service import check_convergence as _check
     from api.services.v3_session_service import simulate_pull as _sim_quick
     from api.services.v3_session_service import simulate_pull_realistic as _sim_real
 
