@@ -98,6 +98,10 @@ def ingest_pull(session_id: str):
     ):
         raise ValidationError("Request requires 'rpm' and 'map_kpa', plus either 've' or 'afr'")
 
+    simulated = data.get("simulated", False)
+    if not isinstance(simulated, bool):
+        raise ValidationError("simulated must be a boolean")
+
     from api.services.v3_session_service import ingest_pull as _ingest
     try:
         result = _ingest(
@@ -108,6 +112,7 @@ def ingest_pull(session_id: str):
             afr=data.get("afr"),
             target_afr=data.get("target_afr"),
             base_ve=data.get("base_ve"),
+            simulated=simulated,
         )
     except KeyError:
         raise NotFoundError(resource="V3 Session", identifier=session_id)

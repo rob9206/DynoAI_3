@@ -42,7 +42,8 @@ vi.mock("@/api/v3Session", () => ({
   materializeRun: vi.fn().mockResolvedValue({ run_id: "run-abc" }),
 }));
 
-import { useV3Session } from "../useV3Session";
+import { getMeasuredCoverage, useV3Session } from "../useV3Session";
+import type { ConvergenceStatus, UncertaintyMapResult } from "@/api/v3Session";
 
 function createWrapper() {
   const queryClient = new QueryClient({
@@ -112,5 +113,64 @@ describe("useV3Session", () => {
     expect(result.current.isIngesting).toBe(false);
     expect(result.current.isFinalizing).toBe(false);
     expect(result.current.isSimulating).toBe(false);
+  });
+});
+
+const status: ConvergenceStatus = {
+  converged: true, coverage_ready: true, blocked_reasons: [], simulation_used: false,
+  total_cells: 3, observed_cells: 2, supported_cells: 2,
+  required_cells: 2, supported_required_cells: 2, measured_pulls: 2,
+  minimum_hits: 3, minimum_pulls: 2, cells_above_threshold: 0,
+  max_uncertainty: 0.1, mean_uncertainty: 0.05, estimated_pulls_remaining: 0,
+};
+const map: UncertaintyMapResult = {
+  rpm_bins: [3000], map_bins: [50, 80, 95], predict_time_ms: 1,
+  ve_map: [[82, 86, 90]], uncertainty_map: [[0.05, 0.05, 0.05]],
+  confidence_map: [[95, 95, 95]], simulation_used: false,
+  hit_count_map: [[0, 3, 5]], supported_mask: [[false, true, true]],
+};
+
+describe("V3 measured coverage", () => {
+  it("counts support within the required area separately from estimates", () => {
+    expect(getMeasuredCoverage(status, map)).toMatchObject({
+      observed: 2, total: 3, covered: 2, required: 2, percent: 100, ready: true,
+    });
+  });
+
+  it("does not promote unsampled or single-pull cells with low uncertainty", () => {
+    const partial = getMeasuredCoverage(
+      { ...status, supported_cells: 1, supported_required_cells: 1, estimated_pulls_remaining: null },
+      { ...map, supported_mask: [[false, false, true]] },
+    );
+    expect(partial).toMatchObject({ covered: 1, percent: 50, ready: false });
+    expect(getMeasuredCoverage({ ...status, measured_pulls: 1 }, map)).toBeNull();
+    expect(getMeasuredCoverage({ ...status, coverage_ready: false }, map)?.ready).toBe(false);
+    expect(getMeasuredCoverage({ ...status, blocked_reasons: ["Pending"] }, map)?.ready).toBe(false);
+  });
+
+  it("rejects old, simulated, inconsistent and malformed evidence", () => {
+    for (const flag of [undefined, true]) {
+      expect(getMeasuredCoverage({ ...status, simulation_used: flag }, map)).toBeNull();
+      expect(getMeasuredCoverage(status, { ...map, simulation_used: flag })).toBeNull();
+    }
+    expect(getMeasuredCoverage(status, { ...map, hit_count_map: undefined })).toBeNull();
+    expect(getMeasuredCoverage(status, { ...map, supported_mask: [[true]] })).toBeNull();
+    expect(getMeasuredCoverage(status, { ...map, hit_count_map: [[0, 2, 5]] })).toBeNull();
+    expect(getMeasuredCoverage(status, { ...map, ve_map: [[82, 86, NaN]] })).toBeNull();
+    expect(getMeasuredCoverage({ ...status, observed_cells: 3 }, map)).toBeNull();
+  });
+
+  it("blocks simulated sessions from both finalization and correction runs", async () => {
+    const api = await import("@/api/v3Session");
+    vi.mocked(api.checkConvergence).mockResolvedValueOnce({ ...status, simulation_used: true });
+    vi.mocked(api.getUncertaintyMap).mockResolvedValueOnce(map);
+    const { result } = renderHook(() => useV3Session("sess-001"), { wrapper: createWrapper() });
+    await waitFor(() => expect(result.current.simulationUsed).toBe(true));
+    expect(result.current.isConverged).toBe(false);
+    expect(result.current.canMaterialize).toBe(false);
+    await expect(result.current.finalize({ ve_table_front: map.ve_map })).rejects.toThrow();
+    await expect(result.current.materializeLatestRun()).rejects.toThrow();
+    expect(api.finalizeSession).not.toHaveBeenCalled();
+    expect(api.materializeRun).not.toHaveBeenCalled();
   });
 });

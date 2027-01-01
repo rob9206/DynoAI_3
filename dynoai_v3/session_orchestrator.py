@@ -15,10 +15,12 @@ Author: Thunderhorse Tuning / DynoAI
 from __future__ import annotations
 
 import logging
+import threading
 import time
 import uuid
 from dataclasses import dataclass
 from enum import Enum
+from functools import wraps
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -82,6 +84,16 @@ class FinalResult:
 # ---------------------------------------------------------------------------
 # Main class
 # ---------------------------------------------------------------------------
+def _session_locked(method):
+    """Keep ingestion and the final check-and-save atomic within one session."""
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return locked
+
+
 class TuningSession:
     """
     Orchestrates a complete accelerated dyno tuning session.
@@ -93,7 +105,9 @@ class TuningSession:
         for pull_data in pulls:
             result = session.ingest_pull(rpm, map_kpa, ve)  # Phase 2
 
-        final = session.finalize(ve_table, operator="robbie")  # Phase 3
+        if session.converged:
+            ve_table = session.surrogate.predict_full_map().ve_map
+            final = session.finalize(ve_table, operator="robbie")  # Phase 3
     """
 
     def __init__(
@@ -107,6 +121,7 @@ class TuningSession:
         calibration_min_matches: int = 1,
     ):
         self.config = config
+        self._lock = threading.RLock()
         self._templates_dir = Path(templates_dir)
         self._constraints_dir = constraints_dir
         self._calibration_library_dir = Path(
@@ -322,11 +337,14 @@ class TuningSession:
     # ------------------------------------------------------------------
     # Phase 2: Ingest pulls
     # ------------------------------------------------------------------
+    @_session_locked
     def ingest_pull(
         self,
         rpm: NDArray[np.float64],
         map_kpa: NDArray[np.float64],
         ve: NDArray[np.float64],
+        *,
+        simulated: bool = False,
     ) -> PullResult:
         """
         Process a completed pull through the GP surrogate.
@@ -334,7 +352,8 @@ class TuningSession:
         Args:
             rpm: Array of RPM values from the pull
             map_kpa: Array of MAP values from the pull
-            ve: Array of VE delta values from the pull
+            ve: Array of absolute VE values from the pull
+            simulated: Keep simulated observations out of measurement support
 
         Returns:
             PullResult with pull number and convergence status
@@ -342,14 +361,16 @@ class TuningSession:
         if self.surrogate is None:
             raise RuntimeError("Session not initialized — call initialize() first")
 
-        self._pull_count += 1
-        self.state = SessionState.IN_PROGRESS
-
-        # Feed data to GP surrogate
+        if self.state == SessionState.COMPLETE:
+            raise ValueError("Cannot ingest into a completed session")
         n_added = self.surrogate.add_pull_data(
-            rpm, map_kpa, ve,
-            pull_number=self._pull_count,
+            rpm, map_kpa, ve, pull_number=self._pull_count + 1, simulated=simulated
         )
+        if n_added:
+            self._pull_count += 1
+            self.state = SessionState.IN_PROGRESS
+            # Cached correction grids belong to the previous pull.
+            self._latest_corrections = None
 
         # Update convergence
         self._convergence = (
@@ -358,7 +379,8 @@ class TuningSession:
 
         # Get next suggestion
         next_rec = (
-            self.advisor.suggest_next_pull() if self.advisor else None
+            self.advisor.suggest_next_pull()
+            if self.advisor and not self.converged else None
         )
 
         logger.info(
@@ -376,10 +398,13 @@ class TuningSession:
     # ------------------------------------------------------------------
     # Phase 3: Finalize
     # ------------------------------------------------------------------
+    @_session_locked
     def finalize(
         self,
         ve_table_front: NDArray[np.float64],
         operator: str = "unknown",
+        *,
+        manual_template: bool = False,
     ) -> FinalResult:
         """
         Phase 3: Store template and generate final output.
@@ -387,6 +412,8 @@ class TuningSession:
         Args:
             ve_table_front: Final VE correction table (front cylinder)
             operator: Operator name
+            manual_template: Explicit offline import of an independent operator
+                table. Never inferred or enabled by the predicted-map endpoint.
 
         Returns:
             FinalResult with template ID and session stats
@@ -394,10 +421,24 @@ class TuningSession:
         if self._template_lib is None:
             raise RuntimeError("Session not initialized — call initialize() first")
 
-        # 1. Build calibration dict
-        calibration = {
-            "ve_table_front": np.asarray(ve_table_front).tolist(),
-        }
+        if self.surrogate is None or self.surrogate.evidence.simulation_used:
+            raise ValueError("Simulated data cannot be saved as a tuning template")
+
+        if self.state != SessionState.IN_PROGRESS:
+            raise ValueError("Finalization requires an active session")
+        table = np.asarray(ve_table_front, dtype=np.float64)
+        if table.shape != self.surrogate.evidence.hits.shape or not np.isfinite(table).all():
+            raise ValueError("VE table must be finite and match the session grid")
+        if not manual_template:
+            # Recompute at save time even if the dashboard reported success.
+            if self.advisor is None or not self.advisor.check_convergence().converged:
+                raise ValueError("Measurement coverage or model checks are incomplete")
+            current = self.surrogate.predict_full_map().ve_map
+            if not np.allclose(table, current, rtol=0, atol=1e-6):
+                raise ValueError("Map has changed. Refresh and review the latest prediction")
+            table = current
+
+        calibration = {"ve_table_front": table.tolist()}
 
         # 2. Store as new template
         template_id = self._template_lib.store_template(

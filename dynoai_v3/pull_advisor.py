@@ -26,6 +26,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from .gp_surrogate import VESurrogate
+from .measurement_support import MAX_RMSE, MIN_HITS, MIN_PULLS
 from .physics_constraints import PhysicsConstraints
 
 logger = logging.getLogger(__name__)
@@ -75,7 +76,17 @@ class ConvergenceStatus:
     mean_uncertainty: float = 0.0
     cells_above_threshold: int = 0
     total_cells: int = 0
-    estimated_pulls_remaining: int = 0
+    estimated_pulls_remaining: Optional[int] = None
+    observed_cells: int = 0
+    supported_cells: int = 0
+    required_cells: int = 0
+    supported_required_cells: int = 0
+    measured_pulls: int = 0
+    minimum_pulls: int = MIN_PULLS
+    minimum_hits: int = MIN_HITS
+    coverage_ready: bool = False
+    simulation_used: bool = False
+    blocked_reasons: List[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -108,7 +119,7 @@ class PullAdvisor:
     # ------------------------------------------------------------------
     # Next pull suggestion
     # ------------------------------------------------------------------
-    def suggest_next_pull(self) -> PullRecommendation:
+    def suggest_next_pull(self) -> Optional[PullRecommendation]:
         """
         Return the recommended next operating point.
 
@@ -118,7 +129,10 @@ class PullAdvisor:
         """
         unc_map = self.surrogate.get_uncertainty_map()
         weights = self._importance_weights()
-        weighted = unc_map * weights
+        evidence = self.surrogate.evidence
+        # Only adjust acquisition scores. Keep the GP uncertainty in VE units.
+        priority = np.where(evidence.supported, unc_map, np.maximum(unc_map, 1.0))
+        weighted = priority * weights
 
         # Apply hit-count penalty to avoid over-sampling the same cells
         hit_penalty = self._get_hit_count_penalty()
@@ -126,6 +140,8 @@ class PullAdvisor:
 
         # Mask out vetoed points and unsafe points
         masked = self._apply_masks(weighted)
+        if not np.isfinite(masked).all() or np.max(masked) <= 0:
+            return None
 
         # Find the best candidate
         idx = np.unravel_index(np.argmax(masked), masked.shape)
@@ -252,32 +268,62 @@ class PullAdvisor:
         Returns:
             ConvergenceStatus with detailed metrics
         """
-        unc_map = self.surrogate.get_uncertainty_map()
-        weights = self._importance_weights()
-        weighted = unc_map * weights
+        if not np.isfinite(threshold) or threshold <= 0:
+            raise ValueError("threshold must be positive and finite")
+        pred = self.surrogate.predict_full_map()
+        unc_map = pred.uncertainty_map
+        weighted = unc_map * self._importance_weights()
+        evidence = self.surrogate.evidence
+        supported = evidence.supported
+        required = self._testable_cells()
+        total = int(required.sum())
+        covered = int(np.count_nonzero(supported & required))
+        measured = len(evidence.pulls)
+        ready = total > 0 and covered == total and measured >= MIN_PULLS
 
-        max_unc = float(np.max(weighted))
-        mean_unc = float(np.mean(unc_map))
-        above = int(np.sum(weighted > threshold))
-        total = unc_map.size
+        valid = np.isfinite(weighted) & (weighted >= 0) & np.isfinite(pred.ve_map)
+        above = int(np.count_nonzero(required & (~valid | (weighted >= threshold))))
+        # Pruning, templating or smoothing can leave an apparently certain
+        # model that disagrees with a cell or hides large within-cell variation.
+        disagrees = supported & (evidence.rms_error(pred.ve_map) >= min(MAX_RMSE, threshold))
+        reasons = []
+        if evidence.simulation_used:
+            reasons.append("Simulation data present. Start a separate measured session.")
+        if not total:
+            reasons.append("No testable cells on this grid.")
+        if measured < MIN_PULLS:
+            reasons.append(f"Need at least {MIN_PULLS} distinct recorded pulls.")
+        if covered < total:
+            reasons.append(f"{total - covered} testable cells lack repeat measurements.")
+        if not self.surrogate.is_fitted or not valid.all():
+            reasons.append("No valid fitted map.")
+        if above:
+            reasons.append(f"{above} testable cells exceed or meet the uncertainty limit.")
+        if np.any(disagrees & required):
+            reasons.append("Predictions disagree with logged values or the readings vary too much.")
 
-        # Estimate remaining pulls: ~1 pull per 3 cells above threshold
-        est_remaining = max(0, (above + 2) // 3)
-
-        # Require both low uncertainty and enough pulls before declaring converged
-        min_observations = 6
-        converged = (
-            max_unc < threshold
-            and len(self.surrogate.observations) >= min_observations
-        )
+        converged = ready and not reasons
+        estimate = None
+        if converged:
+            estimate = 0
+        elif ready and above and len(reasons) == 1:
+            estimate = (above + 2) // 3
 
         return ConvergenceStatus(
             converged=converged,
-            max_uncertainty=max_unc,
-            mean_uncertainty=mean_unc,
+            max_uncertainty=float(np.max(weighted[required & valid], initial=0.0)),
+            mean_uncertainty=float(np.mean(unc_map[valid])) if valid.any() else 0.0,
             cells_above_threshold=above,
-            total_cells=total,
-            estimated_pulls_remaining=est_remaining,
+            total_cells=unc_map.size,
+            estimated_pulls_remaining=estimate,
+            observed_cells=int(np.count_nonzero(evidence.hits)),
+            supported_cells=int(supported.sum()),
+            required_cells=total,
+            supported_required_cells=covered,
+            measured_pulls=measured,
+            coverage_ready=ready,
+            simulation_used=evidence.simulation_used,
+            blocked_reasons=reasons,
         )
 
     # ------------------------------------------------------------------
@@ -329,37 +375,16 @@ class PullAdvisor:
         
         This prevents over-sampling the same operating points.
         """
-        n_rpm = len(self.surrogate.rpm_bins)
-        n_map = len(self.surrogate.map_bins)
-        hit_counts = np.zeros((n_rpm, n_map), dtype=np.float64)
-        
-        # Count observations per cell
-        for obs in self.surrogate.observations:
-            # Skip template observations (pull_number == -1) as they're priors
-            if obs.pull_number == -1:
-                continue
-                
-            r_idx = self._nearest_idx(obs.rpm, self.surrogate.rpm_bins)
-            m_idx = self._nearest_idx(obs.map_kpa, self.surrogate.map_bins)
-            if 0 <= r_idx < n_rpm and 0 <= m_idx < n_map:
-                hit_counts[r_idx, m_idx] += 1
-        
-        # Apply penalty: exponential decay based on hit count
-        # Formula: penalty = exp(-hit_count / threshold)
-        # - 0 hits: penalty = 1.0 (no penalty)
-        # - 5 hits: penalty ≈ 0.61 (moderate penalty)
-        # - 10 hits: penalty ≈ 0.37 (strong penalty)
-        # - 20 hits: penalty ≈ 0.14 (very strong penalty)
-        # - 50+ hits: penalty ≈ 0.0 (effectively masked)
-        hit_threshold = 5.0  # Hits before penalty starts to bite
-        penalty = np.exp(-hit_counts / hit_threshold)
-        
-        # For cells with excessive hits (50+), set penalty to near-zero
-        # This prevents recommending cells that have been hit hundreds of times
-        excessive_hits_mask = hit_counts > 50
-        penalty[excessive_hits_mask] = 0.01
-        
-        return penalty
+        hits = self.surrogate.evidence.hits
+        return np.maximum(0.01, np.exp(-hits / 5.0))
+
+    def _testable_cells(self) -> NDArray[np.bool_]:
+        # A veto suppresses recommendations. It never grants coverage.
+        return np.array([
+            [self.constraints.is_safe_to_test(float(r), float(k))[0]
+             for k in self.surrogate.map_bins]
+            for r in self.surrogate.rpm_bins
+        ], dtype=bool)
 
     def _apply_masks(self, weighted: NDArray[np.float64]) -> NDArray[np.float64]:
         """Mask out vetoed and unsafe points."""
@@ -371,10 +396,7 @@ class PullAdvisor:
             m_idx = self._nearest_idx(map_kpa, self.surrogate.map_bins)
             masked[r_idx, m_idx] = 0.0
 
-        # Mask unsafe RPMs
-        for i, rpm in enumerate(self.surrogate.rpm_bins):
-            if rpm > self.constraints.maps.max_test_rpm:
-                masked[i, :] = 0.0
+        masked[~self._testable_cells()] = 0.0
 
         return masked
 
@@ -386,7 +408,7 @@ class PullAdvisor:
         """Find top-N alternative points (excluding the best)."""
         flat = masked.flatten()
         # Get indices of top values
-        top_indices = np.argsort(flat)[::-1][1: top_n + 1]
+        top_indices = np.argsort(-flat, kind="stable")[1: top_n + 1]
 
         alts: List[PullRecommendation] = []
         for flat_idx in top_indices:
@@ -457,8 +479,10 @@ class PullAdvisor:
     ) -> str:
         """Build a human-readable reason for the recommendation."""
         zone = self._classify_pull(rpm, map_kpa).value.replace("_", " ")
+        if not self.surrogate.evidence.supported[idx]:
+            return f"Limited repeat data in {zone} zone at {rpm:.0f} RPM / {map_kpa:.0f} kPa"
         unc = float(unc_map[idx])
         return (
-            f"Highest uncertainty ({unc:.2f}) in {zone} zone "
+            f"Model uncertainty ({unc:.2f}) in {zone} zone "
             f"at {rpm:.0f} RPM / {map_kpa:.0f} kPa"
         )

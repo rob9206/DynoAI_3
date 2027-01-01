@@ -273,28 +273,27 @@ export function V3ActiveSession({
   onAutoSimulate,
   onFinalize,
 }: V3ActiveSessionProps) {
-  const convergencePct = useMemo(() => {
-    if (!v3.convergence) return 0;
-    return Math.round(
-      ((v3.convergence.total_cells - v3.convergence.cells_above_threshold) /
-        Math.max(v3.convergence.total_cells, 1)) *
-        100
-    );
-  }, [v3.convergence]);
+  const { coverage, simulationUsed } = v3;
+  const estimate = v3.convergence?.estimated_pulls_remaining;
+  const reasons = v3.convergence?.blocked_reasons;
+  const archived = v3.sessionPhase === "complete";
 
   const uncertaintyMapCard = useMemo(() => {
     const um = v3.uncertaintyMap;
-    if (!um) return null;
+    if (!um?.rpm_bins?.length || !um.map_bins?.length) return null;
     return (
       <Card>
         <CardHeader className="pb-3">
           <CardTitle className="text-base flex items-center gap-2">
             <BarChart3 className="h-4 w-4 text-purple-500" />
-            Uncertainty Map
+            VE estimates by RPM and load
             <span className="text-xs font-normal text-muted-foreground ml-auto">
-              {um.predict_time_ms.toFixed(0)}ms GP predict
+              {Number.isFinite(um.predict_time_ms) && `${um.predict_time_ms.toFixed(0)} ms`}
             </span>
           </CardTitle>
+          <CardDescription>
+            Values show predicted VE (%). Cell markings show sample support. Hover for hit counts and model uncertainty.
+          </CardDescription>
         </CardHeader>
         <CardContent>
           <div className="overflow-x-auto">
@@ -311,20 +310,32 @@ export function V3ActiveSession({
                 {um.rpm_bins.map((rpm, ri) => (
                   <tr key={rpm}>
                     <td className="p-1 font-medium text-muted-foreground">{rpm}</td>
-                    {um.uncertainty_map[ri].map((unc, ci) => {
-                      const bg =
-                        unc < 0.5 ? "bg-green-900/40" :
-                        unc < 1.0 ? "bg-yellow-900/40" :
-                        unc < 2.0 ? "bg-orange-900/40" :
-                        "bg-red-900/40";
-                      const veAbsolute = um.ve_map[ri][ci];
+                    {um.map_bins.map((load, ci) => {
+                      const ve = um.ve_map?.[ri]?.[ci];
+                      const unc = um.uncertainty_map?.[ri]?.[ci];
+                      const hits = coverage ? um.hit_count_map?.[ri]?.[ci] : undefined;
+                      const error = um.logged_rmse_map?.[ri]?.[ci];
+                      const hasError = typeof error === "number" && Number.isFinite(error);
+                      const [symbol, label, bg] =
+                        hits === undefined ? ["?", simulationUsed ? "Simulation" : "Support unknown", "bg-zinc-700/30"] :
+                        hits === 0 ? ["–", "Unsampled", "bg-zinc-700/30"] :
+                        hasError && error >= 1 ? ["!", "Check logged differences", "bg-amber-800/50"] :
+                        um.supported_mask?.[ri]?.[ci] === true ? ["✓", "Supported", "bg-teal-800/50"] :
+                        ["·", "Insufficient samples", "bg-amber-800/50"];
+                      const details = [
+                        `${rpm} RPM at ${load} kPa`, label, `Hits: ${hits ?? "unknown"}`,
+                        `Predicted VE: ${Number.isFinite(ve) ? ve.toFixed(1) : "—"}%`,
+                        `Uncertainty: ${Number.isFinite(unc) ? unc.toFixed(2) : "—"}`,
+                        ...(hits && hasError ? [`RMS difference from logged VE: ${error.toFixed(2)} points`] : []),
+                      ].join(" | ");
                       return (
                         <td
                           key={ci}
-                          className={cn("p-1 text-center rounded-sm", bg)}
-                          title={`VE: ${veAbsolute.toFixed(1)}% | Unc: ${unc.toFixed(2)}`}
+                          className={cn("p-1 text-center rounded-sm whitespace-nowrap", bg)}
+                          title={details}
+                          aria-label={details}
                         >
-                          {veAbsolute.toFixed(0)}
+                          {Number.isFinite(ve) ? ve.toFixed(0) : "—"} {symbol}
                         </td>
                       );
                     })}
@@ -333,16 +344,20 @@ export function V3ActiveSession({
               </tbody>
             </table>
           </div>
-          <div className="flex gap-3 mt-3 text-xs text-muted-foreground">
-            <span className="flex items-center gap-1"><span className="w-3 h-3 rounded bg-green-900/40" /> &lt;0.5 (High)</span>
-            <span className="flex items-center gap-1"><span className="w-3 h-3 rounded bg-yellow-900/40" /> 0.5-1.0 (Med)</span>
-            <span className="flex items-center gap-1"><span className="w-3 h-3 rounded bg-orange-900/40" /> 1.0-2.0 (Low)</span>
-            <span className="flex items-center gap-1"><span className="w-3 h-3 rounded bg-red-900/40" /> &gt;2.0 (Skip)</span>
+          <div className="flex flex-wrap gap-3 mt-3 text-xs text-muted-foreground">
+            {coverage ? (
+              <>
+                <span>– Unsampled</span>
+                <span>· Insufficient samples</span>
+                <span>✓ Repeat samples</span>
+                <span>! RMS difference of 1 VE point or more</span>
+              </>
+            ) : <span>? {simulationUsed ? "Simulation data" : "Sample support unavailable"}</span>}
           </div>
         </CardContent>
       </Card>
     );
-  }, [v3.uncertaintyMap]);
+  }, [v3.uncertaintyMap, coverage, simulationUsed]);
 
   return (
     <div className="space-y-6">
@@ -354,23 +369,17 @@ export function V3ActiveSession({
               Session {sessionId?.slice(0, 8)}
             </h3>
             <p className="text-xs text-muted-foreground">
-              {v3.sessionStatus?.engine_family} — {v3.pullCount} pulls — {v3.sessionPhase}
+              {v3.sessionStatus?.engine_family} — {v3.pullCount} pulls{archived && " — archived"}
             </p>
           </div>
         </div>
         <div className="flex items-center gap-2">
-          {v3.isConverged ? (
-            <Badge variant="default" className="bg-green-600">
-              <CheckCircle2 className="h-3 w-3 mr-1" /> Converged
-            </Badge>
-          ) : (
-            <Badge variant="secondary">
-              {v3.convergence?.estimated_pulls_remaining ?? "?"} pulls remaining
-            </Badge>
-          )}
+          <Badge variant="secondary">
+            {simulationUsed ? "Simulation" : v3.isConverged ? "Model checks met" : "Model unverified"}
+          </Badge>
           {v3.initResult?.template_match && (
             <Badge variant="outline">
-              Template {(v3.initResult.template_match.similarity_score * 100).toFixed(0)}%
+              Template similarity {(v3.initResult.template_match.similarity_score * 100).toFixed(0)}%
             </Badge>
           )}
           {v3.initResult?.seed_source === "calibration_library" && (
@@ -430,17 +439,36 @@ export function V3ActiveSession({
         )}
       <Card>
         <CardContent className="pt-6">
-          <div className="flex items-center justify-between mb-2">
-            <span className="text-sm font-medium">Map Convergence</span>
-            <span className="text-sm text-muted-foreground">{convergencePct}%</span>
-          </div>
-          <Progress value={convergencePct} className="h-2" />
-          {v3.convergence && (
-            <p className="text-xs text-muted-foreground mt-2">
-              {v3.convergence.cells_above_threshold} / {v3.convergence.total_cells} cells
-              still above uncertainty threshold
-              {" "}&bull;{" "}Mean uncertainty: {v3.convergence.mean_uncertainty.toFixed(2)}
+          {coverage ? (
+            <>
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-sm font-medium">Required cells with sample support</span>
+                <span className="text-sm text-muted-foreground">
+                  {coverage.covered} / {coverage.required} ({coverage.percent}%)
+                </span>
+              </div>
+              <Progress value={coverage.percent} aria-label="Required cell support" className="h-2" />
+              <p className="text-xs text-muted-foreground mt-2">
+                {coverage.pulls} measured pulls • {coverage.observed} of {coverage.total} cells sampled • {coverage.supported} supported.
+                {" "}Each supported cell needs at least {coverage.minHits} hits across {coverage.minPulls} separate pulls.
+              </p>
+              <p className="text-xs text-muted-foreground mt-2">
+                Only cells within the model’s test limits count toward required coverage. Independent verification is still needed.
+                {!v3.isConverged && !archived && typeof estimate === "number" && Number.isFinite(estimate) && estimate > 0 &&
+                  ` Estimated additional pulls: ${estimate}.`}
+              </p>
+            </>
+          ) : (
+            <p className="text-sm text-muted-foreground">
+              {simulationUsed
+                ? "This session includes simulated data. Start a separate session for measured results."
+                : "Consistent measurement data is unavailable. Model checks are unverified."}
             </p>
+          )}
+          {!simulationUsed && !v3.isConverged && Array.isArray(reasons) && reasons.length > 0 && (
+            <ul className="mt-2 list-disc pl-4 text-xs text-amber-400">
+              {reasons.map((reason, i) => <li key={i}>{reason}</li>)}
+            </ul>
           )}
         </CardContent>
       </Card>
@@ -449,8 +477,13 @@ export function V3ActiveSession({
           <CardHeader className="pb-3">
             <CardTitle className="text-base flex items-center gap-2">
               <Target className="h-4 w-4 text-blue-500" />
-              Next Pull Recommendation
+              Suggested target for operator review
             </CardTitle>
+            {!simulationUsed && (
+              <CardDescription>
+                Simulating a pull makes this session ineligible for saving a measured template.
+              </CardDescription>
+            )}
           </CardHeader>
           <CardContent>
             <div className="flex items-center justify-between">
@@ -518,7 +551,7 @@ export function V3ActiveSession({
                   className="w-full"
                 >
                   <FastForward className="h-4 w-4 mr-1" />
-                  {v3.isAutoSimulating ? "Auto-Running..." : "Auto-Run to Convergence"}
+                  {v3.isAutoSimulating ? "Auto-Running..." : "Run Simulation Series"}
                 </Button>
               </div>
             </div>
@@ -577,14 +610,14 @@ export function V3ActiveSession({
           </CardContent>
         </Card>
       )}
-      {v3.isConverged && v3.sessionPhase !== "complete" && (
+      {v3.isConverged && !archived && (
         <Card className="border-green-800">
           <CardContent className="pt-6">
             <div className="text-center space-y-3">
               <CheckCircle2 className="h-6 w-6 text-green-500 mx-auto" />
-              <h4 className="font-semibold">Session Converged</h4>
+              <h4 className="font-semibold">Model checks met</h4>
               <p className="text-sm text-muted-foreground">
-                The VE map has reached target accuracy. Finalize to save as a template.
+                Review the estimates against independent test data before saving a template.
               </p>
               <Button
                 onClick={onFinalize}
@@ -598,16 +631,10 @@ export function V3ActiveSession({
           </CardContent>
         </Card>
       )}
-      {v3.sessionPhase === "complete" && (
-        <Card className="border-green-800">
-          <CardContent className="pt-6 text-center space-y-2">
-            <CheckCircle2 className="h-8 w-8 text-green-500 mx-auto" />
-            <h3 className="font-semibold">Session Complete</h3>
-            <p className="text-sm text-muted-foreground">
-              {v3.pullCount} pulls &bull; Template stored for future sessions
-            </p>
-          </CardContent>
-        </Card>
+      {archived && (
+        <p className="text-sm text-muted-foreground">
+          Session closed. Check the recorded results before reusing any estimates.
+        </p>
       )}
     </div>
   );
@@ -692,7 +719,7 @@ export function V3TuningTab({ importedTune = null }: V3TuningTabProps) {
   const handleSimulatePull = useCallback(async () => {
     try {
       const result = await v3.simulate({ mode: simMode });
-      const base = `Pull #${result.pull_number}: ${result.observations_added} obs at ${result.target_rpm.toFixed(0)} RPM / ${result.target_map_kpa.toFixed(0)} kPa`;
+      const base = `Simulated pull #${result.pull_number}: ${result.observations_added} obs at ${result.target_rpm.toFixed(0)} RPM / ${result.target_map_kpa.toFixed(0)} kPa`;
       if (result.afr_metrics) {
         const m = result.afr_metrics;
         toast.success(
@@ -708,23 +735,17 @@ export function V3TuningTab({ importedTune = null }: V3TuningTabProps) {
 
   const handleAutoSimulate = useCallback(async () => {
     try {
-      toast.info("Auto-running simulation to convergence...");
+      toast.info("Running a simulation series...");
       const result = await v3.runAutoSimulate({ mode: simMode, max_pulls: 25 });
-      if (result.converged) {
-        toast.success(`Converged after ${result.pulls_completed} pulls!`);
-      } else {
-        toast.warning(
-          `Reached ${result.pulls_completed} pulls without full convergence`
-        );
-      }
+      toast.info(`Simulation stopped after ${result.pulls_completed} pulls. No measurements added.`);
     } catch (err) {
       toast.error("Auto-simulation failed");
     }
   }, [v3, simMode]);
 
   const handleFinalize = useCallback(async () => {
-    if (!v3.uncertaintyMap?.ve_map) {
-      toast.error("No VE map available to finalize");
+    if (!v3.isConverged || !v3.uncertaintyMap?.ve_map) {
+      toast.error("Measured coverage and model checks are required to save a template.");
       return;
     }
     try {
@@ -732,7 +753,7 @@ export function V3TuningTab({ importedTune = null }: V3TuningTabProps) {
         ve_table_front: v3.uncertaintyMap.ve_map,
         operator: "user",
       });
-      toast.success(`Session finalized! Template ${result.template_id} saved.`);
+      toast.success(`Template ${result.template_id} saved.`);
     } catch (err) {
       toast.error("Failed to finalize session");
     }

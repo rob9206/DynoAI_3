@@ -16,6 +16,7 @@ import csv
 import json
 import logging
 import threading
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -24,8 +25,7 @@ import numpy as np
 
 from api.config import get_config
 from api.errors import APIError, ValidationError
-from dynoai.core.ve_math import calculate_ve_correction, correction_to_percentage
-from dynoai.core.afr_targets import get_target_afr_for_map
+from dynoai.core.ve_math import AFRValidationError, calculate_ve_correction, correction_to_percentage
 
 logger = logging.getLogger(__name__)
 
@@ -81,14 +81,7 @@ def _rec_to_dict(rec) -> Dict[str, Any]:
 
 
 def _convergence_to_dict(cs) -> Dict[str, Any]:
-    return {
-        "converged": cs.converged,
-        "max_uncertainty": cs.max_uncertainty,
-        "mean_uncertainty": cs.mean_uncertainty,
-        "cells_above_threshold": cs.cells_above_threshold,
-        "total_cells": cs.total_cells,
-        "estimated_pulls_remaining": cs.estimated_pulls_remaining,
-    }
+    return asdict(cs)
 
 
 def _template_match_to_dict(tm) -> Optional[Dict[str, Any]]:
@@ -202,12 +195,16 @@ def _materialize_latest_run(session_id: str, session: Any) -> Dict[str, Any]:
     """
     Persist the latest cached correction grid into a run folder compatible with /api/apply.
     """
+    if session.surrogate.evidence.simulation_used:
+        raise ValidationError("Simulated sessions cannot create apply runs")
     latest = getattr(session, "_latest_corrections", None)
     if not isinstance(latest, dict):
         raise ValidationError(
             "No cached v3 corrections found for this session. Run Analyze/Update first."
         )
 
+    if latest.get("source") != "import_corrections":
+        raise ValidationError("Only explicitly imported correction grids can be materialized")
     correction_grid = latest.get("correction_grid")
     rpm_bins = latest.get("rpm_bins")
     map_bins = latest.get("map_bins")
@@ -483,10 +480,11 @@ def import_base_ve(
     _ensure_bins_match("MAP", session.surrogate.map_bins, map_bins_arr)
 
     ve_array = np.array(ve_table, dtype=np.float64)
-    if ve_array.ndim != 2:
-        raise ValidationError("ve_table must be a 2D array")
+    if ve_array.shape != (rpm_bins_arr.size, map_bins_arr.size) or not np.isfinite(ve_array).all():
+        raise ValidationError("ve_table must be finite and match the session grid")
 
     # Replace any template observations with the imported base VE table.
+    session._latest_corrections = None
     session.surrogate.observations = []
     session.surrogate.template_observation_count = 0
     session.surrogate.is_fitted = False
@@ -512,51 +510,58 @@ def ingest_pull(
     afr: Optional[List[float]] = None,
     target_afr: Optional[List[float]] = None,
     base_ve: Optional[List[float]] = None,
+    *,
+    simulated: bool = False,
 ) -> Dict[str, Any]:
     """
     Ingest pull data and return result.
     
-    Accepts either pre-calculated Absolute VE OR raw AFR data.
-    If AFR is provided, base_ve is highly recommended to calculate precise Absolute VE.
-    If base_ve is missing, it will assume the surrogate's current prediction or a default
-    (which may be inaccurate, so providing base_ve is preferred).
+    Accepts absolute VE or raw AFR with the corresponding base VE.
+    An assumed base would turn a guess into measurement evidence.
     """
+    from dynoai_v3.session_orchestrator import SessionState
+
     session = _get_session(session_id)
-    
-    # helper: validate and convert to numpy
-    rpm_arr = np.array(rpm, dtype=np.float64)
-    map_arr = np.array(map_kpa, dtype=np.float64)
-    
+    if session.state == SessionState.COMPLETE:
+        raise ValidationError("Cannot ingest into a completed session")
+
+    def channel(values, name):
+        try:
+            arr = np.asarray(values, dtype=np.float64)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError(f"Invalid {name} data") from exc
+        if arr.ndim != 1 or arr.size == 0 or arr.size != len(rpm):
+            raise ValidationError(f"{name} must be a nonempty vector aligned with rpm")
+        if not np.isfinite(arr).all() or (arr <= 0).any():
+            raise ValidationError(f"{name} must contain positive finite values")
+        return arr
+
+    rpm_arr = channel(rpm, "rpm")
+    map_arr = channel(map_kpa, "map_kpa")
+
     # 1. Determine Absolute VE
     if ve is not None:
         # Trust provided Absolute VE (legacy/frontend-calculated)
-        ve_arr = np.array(ve, dtype=np.float64)
+        ve_arr = channel(ve, "ve")
     
     elif afr is not None:
         # Calculate from AFR using Core Math
-        afr_arr = np.array(afr, dtype=np.float64)
+        afr_arr = channel(afr, "afr")
         count = len(afr_arr)
         
         # Determine targets
         if target_afr is not None:
-            target_arr = np.array(target_afr, dtype=np.float64)
+            target_arr = channel(target_afr, "target_afr")
         else:
-            # Lookup targets based on MAP
-            target_arr = np.zeros(count, dtype=np.float64)
-            for i in range(count):
-                seeded_target = _target_afr_from_seed(session, float(map_arr[i]))
-                target_arr[i] = (
-                    float(seeded_target)
-                    if seeded_target is not None
-                    else get_target_afr_for_map(float(map_arr[i]))
-                )
-                
-        # Determine Base VE (defaults to 100.0 if missing - simplistic but prevents crash)
-        if base_ve is not None:
-            base_ve_arr = np.array(base_ve, dtype=np.float64)
-        else:
-            logger.warning("Ingesting AFR without base_ve; assuming Base VE = 80.0 for calculation.")
-            base_ve_arr = np.full(count, 80.0, dtype=np.float64)
+            # A generic AFR schedule cannot stand in for this calibration.
+            targets = [_target_afr_from_seed(session, float(kpa)) for kpa in map_arr]
+            if any(value is None for value in targets):
+                raise ValidationError("target_afr is required without calibration targets")
+            target_arr = channel(targets, "target_afr")
+
+        if base_ve is None:
+            raise ValidationError("base_ve is required when ingesting AFR")
+        base_ve_arr = channel(base_ve, "base_ve")
 
         # Calculate Absolute VE using rigorous math
         # Correction = Measured / Target
@@ -568,7 +573,10 @@ def ingest_pull(
             base = float(base_ve_arr[i])
             
             # Use Core Math for calculation
-            correction = calculate_ve_correction(measured, target)
+            try:
+                correction = calculate_ve_correction(measured, target)
+            except AFRValidationError as exc:
+                raise ValidationError(f"Invalid AFR at sample {i}") from exc
             
             # Calculate New Absolute VE
             new_ve = base * correction
@@ -588,6 +596,7 @@ def ingest_pull(
         rpm_arr,
         map_arr,
         ve_arr,
+        simulated=simulated,
     )
     return {
         "pull_number": result.pull_number,
@@ -608,7 +617,7 @@ def import_corrections(
     map_bins: List[float],
     fmt: str,
 ) -> Dict[str, Any]:
-    """Import correction grid into the session as synthetic observations."""
+    """Cache corrections for explicit export. A delta is not a measured VE value."""
     from dynoai_v3.session_orchestrator import SessionState
 
     session = _get_session(session_id)
@@ -628,8 +637,8 @@ def import_corrections(
     _ensure_bins_match("MAP", session.surrogate.map_bins, map_bins_arr)
 
     corr_array = np.array(corrections, dtype=np.float64)
-    if corr_array.ndim != 2:
-        raise ValidationError("corrections must be a 2D array")
+    if corr_array.shape != (rpm_bins_arr.size, map_bins_arr.size) or not np.isfinite(corr_array).all():
+        raise ValidationError("corrections must be finite and match the session grid")
 
     # Cache imported grid for potential materialization/apply bridge.
     multiplier_grid = _normalize_multiplier_grid(corr_array, fmt=fmt)
@@ -641,53 +650,11 @@ def import_corrections(
         source="import_corrections",
     )
 
-    rpm_values: List[float] = []
-    map_values: List[float] = []
-    ve_deltas: List[float] = []
-
-    for r_idx, rpm in enumerate(rpm_bins_arr):
-        for m_idx, map_kpa in enumerate(map_bins_arr):
-            if r_idx >= corr_array.shape[0] or m_idx >= corr_array.shape[1]:
-                continue
-            raw = float(corr_array[r_idx, m_idx])
-            if fmt == "multiplier":
-                delta_pct = (raw - 1.0) * 100.0
-            else:
-                delta_pct = raw
-
-            if abs(delta_pct) < 1e-6:
-                continue
-
-            rpm_values.append(float(rpm))
-            map_values.append(float(map_kpa))
-            ve_deltas.append(delta_pct)
-
-    if len(ve_deltas) == 0:
-        return {
-            "status": "imported",
-            "observations_added": 0,
-            "convergence": (
-                _convergence_to_dict(session._convergence)
-                if session._convergence
-                else None
-            ),
-        }
-
-    result = session.ingest_pull(
-        np.array(rpm_values, dtype=np.float64),
-        np.array(map_values, dtype=np.float64),
-        np.array(ve_deltas, dtype=np.float64),
-    )
-
     return {
         "status": "imported",
-        "observations_added": result.observations_added,
-        "convergence": (
-            _convergence_to_dict(result.convergence) if result.convergence else None
-        ),
-        "next_suggestion": (
-            _rec_to_dict(result.next_suggestion) if result.next_suggestion else None
-        ),
+        "observations_added": 0,
+        "convergence": _convergence_to_dict(session.advisor.check_convergence()),
+        "next_suggestion": None,
     }
 
 
@@ -698,10 +665,10 @@ def finalize_session(
 ) -> Dict[str, Any]:
     """Finalize session, store template, return result."""
     session = _get_session(session_id)
-    result = session.finalize(
-        ve_table_front=np.array(ve_table_front, dtype=np.float64),
-        operator=operator,
-    )
+    try:
+        result = session.finalize(ve_table_front=ve_table_front, operator=operator)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(str(exc)) from exc
 
     # Best-effort cleanup of any per-session simulation assets.
     # (simulate_pull_realistic keeps a simulator running for performance.)
@@ -727,13 +694,15 @@ def materialize_run(session_id: str) -> Dict[str, Any]:
     return _materialize_latest_run(session_id, session)
 
 
-def suggest_next_pull(session_id: str) -> Dict[str, Any]:
+def suggest_next_pull(session_id: str) -> Optional[Dict[str, Any]]:
     """Get the advisor's next pull recommendation."""
     session = _get_session(session_id)
     if session.advisor is None:
         raise RuntimeError("Session not initialized")
+    if session.advisor.check_convergence().converged:
+        return None
     rec = session.advisor.suggest_next_pull()
-    return _rec_to_dict(rec)
+    return _rec_to_dict(rec) if rec is not None else None
 
 
 def check_convergence(session_id: str) -> Dict[str, Any]:
@@ -765,10 +734,16 @@ def get_uncertainty_map(session_id: str) -> Dict[str, Any]:
     if session.surrogate is None:
         raise RuntimeError("Session not initialized")
     pred = session.surrogate.predict_full_map()
+    evidence = session.surrogate.evidence
+    errors = evidence.rms_error(pred.ve_map)
     return {
         "ve_map": pred.ve_map.tolist(),
         "uncertainty_map": pred.uncertainty_map.tolist(),
         "confidence_map": pred.confidence_map.tolist(),
+        "hit_count_map": evidence.hits.tolist(),
+        "logged_rmse_map": np.where(evidence.hits > 0, errors, None).tolist(),
+        "supported_mask": evidence.supported.tolist(),
+        "simulation_used": evidence.simulation_used,
         "predict_time_ms": pred.predict_time_ms,
         "rpm_bins": session.surrogate.rpm_bins.tolist(),
         "map_bins": session.surrogate.map_bins.tolist(),
@@ -857,6 +832,8 @@ def simulate_pull_realistic(
         if session.advisor is None:
             raise RuntimeError("Session not initialized")
         rec = session.advisor.suggest_next_pull()
+        if rec is None:
+            raise ValidationError("No eligible pull target")
         rpm = rpm or rec.rpm
         map_kpa = map_kpa or rec.map_kpa
         if hasattr(rec, "pull_mode"):
@@ -1158,7 +1135,8 @@ def simulate_pull_realistic(
         map_kpa=map_arr.tolist(),
         afr=afr_meas.tolist(),
         target_afr=afr_target.tolist(),
-        base_ve=base_ve_values.tolist()
+        base_ve=base_ve_values.tolist(),
+        simulated=True,
     )
     
     # Unpack the dict result to match local variables expected below
@@ -1245,6 +1223,8 @@ def simulate_pull(
         if session.advisor is None:
             raise RuntimeError("Session not initialized")
         rec = session.advisor.suggest_next_pull()
+        if rec is None:
+            raise ValidationError("No eligible pull target")
         rpm = rpm or rec.rpm
         map_kpa = map_kpa or rec.map_kpa
         if hasattr(rec, "pull_mode"):
@@ -1310,7 +1290,8 @@ def simulate_pull(
         map_kpa=map_arr.tolist(),
         afr=measured_afr_arr.tolist(),
         target_afr=target_afr_arr.tolist(),
-        base_ve=base_ve_arr.tolist()
+        base_ve=base_ve_arr.tolist(),
+        simulated=True,
     )
 
     logger.info(

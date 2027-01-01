@@ -11,7 +11,7 @@ corrections. This aligns with Power Vision PVV format and provides intuitive
 display values.
 
 Why GP, Not Neural Network:
-    1. Calibrated uncertainty estimates out of the box
+    1. Model uncertainty plus separate observed-data support
     2. Works well with small datasets (10-30 pulls)
     3. Interpretable — inspect kernel, lengthscales, noise model
     4. Industry standard in calibration tools (AVL CAMEO, ETAS ASCMO)
@@ -36,6 +36,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from numpy.typing import NDArray
+
+from .measurement_support import MeasurementSupport
 
 logger = logging.getLogger(__name__)
 
@@ -124,6 +126,7 @@ class Observation:
     ve_delta: float  # Absolute VE percentage (e.g., 85.5%)
     pull_number: Optional[int] = None
     timestamp: Optional[float] = None
+    simulated: bool = False
 
 
 @dataclass
@@ -164,7 +167,7 @@ class VESurrogate:
 
     Usage:
         s = VESurrogate(rpm_bins, map_bins, "m8_114")
-        s.add_observation(Observation(rpm=3500, map_kpa=100, ve_delta=2.5))
+        s.add_observation(Observation(rpm=3500, map_kpa=100, ve_delta=92.5))
         pred = s.predict(3500, 100)
         full = s.predict_full_map()
     """
@@ -182,6 +185,7 @@ class VESurrogate:
         self._backend = backend or GP_BACKEND
         self.observations: List[Observation] = []
         self.template_observation_count: int = 0
+        self.evidence = MeasurementSupport(self.rpm_bins, self.map_bins)
 
         # Store raw seed VE table for exact 1:1 reproduction (PVV import)
         self._seed_ve_table: Optional[NDArray[np.float64]] = None
@@ -240,8 +244,18 @@ class VESurrogate:
     # ------------------------------------------------------------------
     # Add data
     # ------------------------------------------------------------------
+    @staticmethod
+    def _valid_sample(rpm, kpa, ve) -> bool:
+        return bool(
+            np.isfinite(rpm) and rpm > 0 and np.isfinite(kpa) and kpa > 0
+            and np.isfinite(ve) and abs(ve - 85.0) <= _MAX_VE_DEVIATION
+        )
+
     def add_observation(self, obs: Observation) -> None:
         """Add a single measured data point (marks model stale)."""
+        if not self._valid_sample(obs.rpm, obs.map_kpa, obs.ve_delta):
+            return
+        self.evidence.record(obs)
         if obs.timestamp is None:
             obs.timestamp = time.time()
         self.observations.append(obs)
@@ -254,6 +268,8 @@ class VESurrogate:
         map_kpa: NDArray[np.float64],
         ve: NDArray[np.float64],
         pull_number: Optional[int] = None,
+        *,
+        simulated: bool = False,
     ) -> int:
         """
         Ingest an entire pull's worth of data.
@@ -273,33 +289,24 @@ class VESurrogate:
         map_kpa = np.asarray(map_kpa, dtype=np.float64)
         ve = np.asarray(ve, dtype=np.float64)
 
-        accepted = 0
+        if rpm.ndim != 1 or rpm.shape != map_kpa.shape or rpm.shape != ve.shape:
+            raise ValueError("RPM, MAP and VE must be equal-length 1-D arrays")
         ts = time.time()
-
-        for i in range(len(rpm)):
-            # Reject unrealistic VE values (typical range 60-120%)
-            if abs(ve[i] - 85.0) > _MAX_VE_DEVIATION:
-                logger.debug(
-                    "Rejected extreme VE value: %.2f%% at RPM=%.0f MAP=%.0f",
-                    ve[i],
-                    rpm[i],
-                    map_kpa[i],
-                )
-                continue
-            self.observations.append(
-                Observation(
-                    rpm=float(rpm[i]),
-                    map_kpa=float(map_kpa[i]),
-                    ve_delta=float(ve[i]),  # Stores absolute VE %
-                    pull_number=pull_number,
-                    timestamp=ts,
-                )
-            )
-            accepted += 1
-
-        if accepted > 0:
-            self._prune_observations_if_needed()
-            self._stale = True
+        rows = [
+            Observation(float(r), float(m), float(v), pull_number, ts, simulated)
+            for r, m, v in zip(rpm, map_kpa, ve)
+            if self._valid_sample(r, m, v)
+        ]
+        if not rows:
+            return 0
+        if not simulated and not self.evidence.accept_batch(rows):
+            return 0
+        for obs in rows:
+            self.evidence.record(obs)
+        accepted = len(rows)
+        self.observations.extend(rows)
+        self._prune_observations_if_needed()
+        self._stale = True
 
         logger.info(
             "Pull data ingested: %d/%d accepted (pull #%s)",
@@ -384,7 +391,9 @@ class VESurrogate:
         if self._stale:
             self._refit()
 
-        if not self.is_fitted or self._gp_model is None:
+        if not self.is_fitted or self._gp_model is None or (
+            self._backend == "sklearn" and getattr(self._gp_model, "alpha_", None) is None
+        ):
             return PointPrediction(
                 ve_delta=0.0,
                 uncertainty=10.0,
@@ -396,7 +405,10 @@ class VESurrogate:
         mean, std = self._gp_model.predict(X, return_std=True)
 
         unc = float(std[0])
-        conf = uncertainty_to_confidence(unc)
+        index = self.evidence.cell(rpm, map_kpa)
+        conf = 20.0 if index is None else float(self.evidence.confidence(
+            uncertainty_to_confidence(unc), float(mean[0]), index
+        ))
         return PointPrediction(
             ve_delta=float(mean[0]),
             uncertainty=unc,
@@ -437,7 +449,7 @@ class VESurrogate:
                 unc_map = np.full(
                     (n_rpm, n_map), 1.0
                 )  # Medium uncertainty until real pulls
-                conf_map = _uncertainty_map_to_confidence(unc_map)
+                conf_map = np.full_like(unc_map, 20.0)
                 elapsed = (time.time() - t0) * 1000
 
                 logger.info(
@@ -479,7 +491,9 @@ class VESurrogate:
 
         ve_map = means.reshape(n_rpm, n_map)
         unc_map = stds.reshape(n_rpm, n_map)
-        conf_map = _uncertainty_map_to_confidence(unc_map)
+        conf_map = self.evidence.confidence(
+            _uncertainty_map_to_confidence(unc_map), ve_map
+        )
 
         elapsed = (time.time() - t0) * 1000
 
@@ -607,6 +621,8 @@ class VESurrogate:
             "map_bins": self.map_bins.tolist(),
             "template_observation_count": self.template_observation_count,
             "gp_backend": self._backend,
+            "measurement_support": self.evidence.to_dict(),
+            "seed_ve": self._seed_ve_table.tolist() if self._seed_ve_table is not None else None,
             "observations": [
                 {
                     "rpm": o.rpm,
@@ -614,6 +630,7 @@ class VESurrogate:
                     "ve_delta": o.ve_delta,
                     "pull_number": o.pull_number,
                     "timestamp": o.timestamp,
+                    "simulated": o.simulated,
                 }
                 for o in self.observations
             ],
@@ -640,6 +657,13 @@ class VESurrogate:
         s = cls(rpm_bins, map_bins, state["engine_family"], backend=backend)
         s.template_observation_count = state.get("template_observation_count", 0)
 
+        # Legacy states lack provenance. Keep predictions available, but do
+        # not count historical rows as evidence of a measured pull.
+        if state.get("measurement_support") is not None:
+            s.evidence.restore(state["measurement_support"])
+        if state.get("seed_ve") is not None:
+            s._seed_ve_table = np.asarray(state["seed_ve"], dtype=np.float64)
+
         for od in state["observations"]:
             s.observations.append(
                 Observation(
@@ -648,6 +672,7 @@ class VESurrogate:
                     ve_delta=od["ve_delta"],
                     pull_number=od.get("pull_number"),
                     timestamp=od.get("timestamp"),
+                    simulated=bool(od.get("simulated", False)),
                 )
             )
 

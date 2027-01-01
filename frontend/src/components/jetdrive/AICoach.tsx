@@ -22,15 +22,13 @@ import {
 } from '../ui/sheet';
 import { useV3Session } from '../../hooks/useV3Session';
 import { useApplyRollback } from '../../hooks/useApplyRollback';
-import api, { handleApiError } from '../../lib/api';
-import { getV3Status, type CreateSessionPayload, type HardwareConfig, type ConvergenceStatus } from '../../api/v3Session';
+import { handleApiError } from '../../lib/api';
+import { getV3Status, type CreateSessionPayload, type HardwareConfig } from '../../api/v3Session';
 import { TuneImport, type TuneImportResult } from './TuneImport';
 import { AFRTargetTable, DEFAULT_AFR_TARGETS } from './AFRTargetTable';
 import { calculateCoverage, getCoverageGrade } from '../../utils/veApply/coverageCalculator';
 
 const MISSING_VALUE = '—';
-const JETDRIVE_API_BASE = `${import.meta.env.VITE_API_URL || 'http://localhost:5001'}/api/jetdrive`;
-const V3_MATERIALIZE_FALLBACK_ENABLED = import.meta.env.VITE_V3_MATERIALIZE_FALLBACK !== 'false';
 
 const ENGINE_FAMILIES = [
   { value: 'm8_107', label: 'M8 107 (Air-Cooled)' },
@@ -184,7 +182,7 @@ export function AICoach({
       }
       return;
     }
-    const label = v3.nextPull.pull_mode === 'steady_state' ? 'Steady-state' : 'WOT';
+    const label = v3.nextPull.pull_mode === 'steady_state' ? 'Steady-state' : 'Acceleration';
     const rpm = Math.round(v3.nextPull.rpm);
     const map = Math.round(v3.nextPull.map_kpa);
     const key = `${rpm}|${map}|${label}`;
@@ -208,105 +206,13 @@ export function AICoach({
       return;
     }
 
-    const targetRunId =
-      effectiveRunId ??
-      `dyno_${new Date().toISOString().slice(0, 10).replace(/-/g, '')}_${Date.now().toString(36)}`;
-
+    // Applying a correction must never run a simulator or reuse another run.
+    if (!v3.canMaterialize || v3.isMaterializingRun) return;
     try {
-      let resolvedRunId: string | null = null;
-      try {
-        console.log('[AI Coach] Attempting to materialize run...');
-        const materialized = await v3.materializeLatestRun();
-        resolvedRunId = materialized.run_id;
-        console.log('[AI Coach] Materialize successful:', resolvedRunId);
-      } catch (materializeError) {
-        console.error('[AI Coach] Materialize failed:', materializeError);
-        const materializeErrorMessage = handleApiError(materializeError);
-        console.log('[AI Coach] Materialize error message:', materializeErrorMessage);
-
-        // If no cached correction surface exists yet, run one realistic v3 update
-        // and retry materialize before dropping to legacy fallback.
-        if (
-          materializeErrorMessage.toLowerCase().includes('run analyze/update first') ||
-          materializeErrorMessage.toLowerCase().includes('no cached v3 corrections')
-        ) {
-          try {
-            console.log('[AI Coach] No corrections cached, running simulate() first...');
-            await v3.simulate({ mode: 'realistic' });
-            console.log('[AI Coach] Simulate completed, refreshing session data...');
-            await v3.refreshSessionData();
-            setLastAnalyzedAt(new Date().toISOString());
-            // Wait a bit for corrections to be cached
-            await new Promise(resolve => setTimeout(resolve, 500));
-            console.log('[AI Coach] Retrying materialize after simulate...');
-            const retried = await v3.materializeLatestRun();
-            resolvedRunId = retried.run_id;
-            console.log('[AI Coach] Materialize successful after simulate:', resolvedRunId);
-          } catch (simulateError) {
-            console.error('[AI Coach] Simulate or materialize retry failed:', simulateError);
-            const simulateErrorMsg = handleApiError(simulateError);
-            toast.error('Failed to generate corrections', {
-              description: simulateErrorMsg || 'Could not create corrections. Try triggering a pull first.',
-            });
-            // Continue to fallback path below when retry fails.
-          }
-        }
-
-        if (resolvedRunId) {
-          if (!effectiveRunId || resolvedRunId !== effectiveRunId) {
-            setSessionRunId(resolvedRunId);
-            onRunIdChange?.(resolvedRunId);
-          }
-          setLastRunReadyAt(new Date().toISOString());
-          await applyRollback.apply(resolvedRunId);
-          return;
-        }
-
-        if (!V3_MATERIALIZE_FALLBACK_ENABLED) {
-          throw materializeError;
-        }
-
-        const analyzeWithMode = async (mode: 'simulator_pull' | 'simulate') => {
-          const analyzeRes = await api.post(`${JETDRIVE_API_BASE}/analyze`, {
-            run_id: targetRunId,
-            mode,
-            afr_targets: localTargets,
-          });
-          return analyzeRes.data as {
-            success?: boolean;
-            run_id?: string;
-            error?: string;
-          };
-        };
-
-        let analyzeData: { success?: boolean; run_id?: string; error?: string } | null = null;
-        let analyzeErr: unknown = null;
-        try {
-          analyzeData = await analyzeWithMode('simulator_pull');
-        } catch (error) {
-          analyzeErr = error;
-        }
-        if (!analyzeData?.success && !analyzeData?.run_id) {
-          try {
-            analyzeData = await analyzeWithMode('simulate');
-            analyzeErr = null;
-          } catch (error) {
-            analyzeErr = error;
-          }
-        }
-        if (!analyzeData?.run_id) {
-          const fallbackError =
-            analyzeData?.error ||
-            (analyzeErr ? handleApiError(analyzeErr) : undefined) ||
-            materializeErrorMessage;
-          throw new Error(fallbackError || 'Failed to materialize run for apply.');
-        }
-        resolvedRunId = analyzeData.run_id;
-        toast.info('Using temporary legacy analyze fallback for this apply.');
-      }
-
-      if (!resolvedRunId) {
-        throw new Error('Failed to materialize run for apply.');
+      const materialized = await v3.materializeLatestRun();
+      const resolvedRunId = materialized.run_id;
+      if (!materialized.success || materialized.session_id !== sessionId || !resolvedRunId) {
+        throw new Error('No correction run for the active session.');
       }
 
       if (!effectiveRunId || resolvedRunId !== effectiveRunId) {
@@ -317,7 +223,6 @@ export function AICoach({
 
       console.log('[AI Coach] Applying corrections with run_id:', resolvedRunId);
       await applyRollback.apply(resolvedRunId);
-      toast.success('Corrections applied successfully');
     } catch (error) {
       console.error('[AI Coach] Apply corrections failed:', error);
       const errorMsg = handleApiError(error);
@@ -326,7 +231,7 @@ export function AICoach({
         duration: 5000,
       });
     }
-  }, [applyRollback, effectiveRunId, localTargets, onRunIdChange, sessionId, v3]);
+  }, [applyRollback, effectiveRunId, onRunIdChange, sessionId, v3]);
 
   useEffect(() => {
     const handler = (event: Event) => {
@@ -374,7 +279,11 @@ export function AICoach({
         toast.info('AI session is not ready yet. Wait for session to initialize.');
         return;
       }
-      if (v3.isSimulating) {
+      if (v3.coverage?.pulls) {
+        toast.info('Use a separate session for simulated pulls.');
+        return;
+      }
+      if (v3.isSimulating || v3.isMaterializingRun || applyRollback.status !== 'idle') {
         console.log('[AI Coach] Already simulating, skipping update');
         return;
       }
@@ -406,7 +315,7 @@ export function AICoach({
             const obsAdded = result?.observations_added ?? 0;
             if (obsAdded > 0) {
               console.log('[AI Coach] Update successful - observations added:', obsAdded);
-              toast.success(`AI Coach updated: ${obsAdded} observations added`);
+              toast.success(`Simulation: ${obsAdded} simulated observations`);
             } else {
               console.warn('[AI Coach] Simulate completed but no observations added');
               toast.warning('AI Coach update completed but no new observations. Check simulator data.');
@@ -431,15 +340,9 @@ export function AICoach({
     // Listen for pull completion event (fires when pull finishes)
     window.addEventListener('dynoai:simulator-pull-complete', handler);
     return () => window.removeEventListener('dynoai:simulator-pull-complete', handler);
-  }, [sessionId, v3]);
+  }, [sessionId, v3, applyRollback.status]);
 
-  const totalSteps = v3.initResult?.estimated_pulls
-    ? v3.initResult.estimated_pulls
-    : v3.convergence
-      ? v3.pullCount + v3.convergence.estimated_pulls_remaining
-      : null;
-  const currentStep = totalSteps ? Math.min(v3.pullCount + 1, totalSteps) : null;
-  const stepProgress = totalSteps ? Math.round((currentStep! / totalSteps) * 100) : 0;
+  const { coverage, simulationUsed } = v3;
 
   // Calculate zone-weighted coverage from hit counts
   const frontCoverageReport = useMemo(() => {
@@ -471,12 +374,12 @@ export function AICoach({
 
   const guidanceTitle = v3.nextPull
     ? v3.nextPull.pull_mode === 'steady_state'
-      ? 'Ready for steady-state pull'
-      : 'Ready for WOT pull'
-    : 'Awaiting pull recommendation';
+      ? 'Suggested steady-state target'
+      : 'Suggested acceleration target'
+    : v3.isConverged ? 'Model checks met' : 'No suggested target';
   const guidanceDetail = v3.nextPull
     ? `${Math.round(v3.nextPull.rpm)} RPM @ ${Math.round(v3.nextPull.map_kpa)} kPa`
-    : 'Start a session to generate AI guidance';
+    : 'Review the measured data before proceeding.';
 
   const planItems = v3.initResult?.initial_plan?.slice(0, 3) ?? [];
 
@@ -493,9 +396,13 @@ export function AICoach({
   const formattedRunReadyAt = lastRunReadyAt
     ? new Date(lastRunReadyAt).toLocaleTimeString()
     : MISSING_VALUE;
-  const applyStateText = applyRollback.canApply
-    ? 'Ready to apply for current run'
-    : 'Applied for this run; trigger new pull/update to apply again';
+  const applyStateText = simulationUsed
+    ? 'Simulation data cannot be applied. Use a separate session for measured data.'
+    : !v3.canMaterialize
+      ? 'Waiting for session data.'
+      : applyRollback.canApply
+        ? 'Apply requires corrections from this session.'
+        : 'Corrections applied for this run.';
 
   if (v3.sessionPhase === 'idle') {
     return (
@@ -542,7 +449,7 @@ export function AICoach({
           <div className="rounded-lg border border-zinc-800 bg-zinc-950/40 p-3">
             <div className="text-xs uppercase tracking-wider text-zinc-500">3. Start Session</div>
             <div className="mt-2 text-sm text-zinc-300">
-              Estimated pulls: {v3.initResult?.estimated_pulls ?? '6-8'}
+              Pull count depends on the measured data.
             </div>
             {v3StatusQuery.data?.available === false && !v3StatusQuery.isLoading && (
               <div className="mt-2 text-xs text-amber-400">
@@ -707,31 +614,36 @@ export function AICoach({
       <div className="border-b border-zinc-800 px-4 py-4">
         <div className="flex items-center justify-between text-xs text-zinc-500">
           <span className="uppercase tracking-wider">AI Coach</span>
-          {currentStep && totalSteps ? (
-            <span className="text-zinc-400">
-              Step {currentStep} / ~{totalSteps}
-            </span>
-          ) : (
-            <span className="text-zinc-400">Step ? / ~?</span>
-          )}
+          <span className="text-zinc-400">
+            {simulationUsed ? 'Simulation' : coverage
+              ? `${coverage.covered} / ${coverage.required} required cells supported`
+              : 'Coverage unavailable'}
+          </span>
         </div>
-        <Progress value={stepProgress} className="mt-2 h-2 bg-zinc-800 border-0" />
+        {coverage && (
+          <Progress aria-label="Required cell support" value={coverage.percent} className="mt-2 h-2 bg-zinc-800 border-0" />
+        )}
         <div className="mt-3 text-sm font-semibold text-zinc-100">{guidanceTitle}</div>
         <div className="mt-1 text-xs text-zinc-400">{guidanceDetail}</div>
         <div className="mt-3 rounded-md border border-zinc-800 bg-zinc-950/40 px-3 py-2 text-[11px] text-zinc-400">
           <div>Last analyzed update: {formattedLastAnalyzedAt}</div>
-          <div>Run ready: {effectiveRunId ?? MISSING_VALUE}</div>
+          <div>Analysis run: {effectiveRunId ?? MISSING_VALUE}</div>
           <div>Run prepared at: {formattedRunReadyAt}</div>
           <div>{applyStateText}</div>
         </div>
         {sessionId && v3.sessionPhase !== 'idle' && (
           <div className="mt-3">
+            {!simulationUsed && (
+              <p className="mb-2 text-xs text-amber-400">
+                Simulating a pull disables applying corrections for this session.
+              </p>
+            )}
             <Button
               type="button"
               variant="outline"
               size="sm"
               className="w-full text-xs"
-              disabled={v3.isSimulating}
+              disabled={v3.isSimulating || v3.isMaterializingRun || applyRollback.status !== 'idle'}
               onClick={async () => {
                 try {
                   console.log('[AI Coach] Manual update triggered', {
@@ -758,7 +670,7 @@ export function AICoach({
                   
                   const obsAdded = result?.observations_added ?? 0;
                   if (obsAdded > 0) {
-                    toast.success(`AI Coach updated: ${obsAdded} observations added`);
+                    toast.success(`Simulation: ${obsAdded} simulated observations`);
                   } else {
                     toast.warning('Update completed but no observations added. Check simulator status.');
                   }
@@ -772,15 +684,15 @@ export function AICoach({
                 }
               }}
             >
-              {v3.isSimulating ? 'Updating...' : 'Update Now'}
+              {v3.isSimulating ? 'Simulating...' : 'Simulate Pull'}
             </Button>
           </div>
         )}
 
-        {/* Section 2: Convergence — percentage bars only */}
+        {/* External cylinder hit counts are separate from V3 model support. */}
         <div className="mt-3 space-y-2">
           <div className="flex items-center justify-between text-xs text-zinc-400">
-            <span>Overall</span>
+            <span>{simulationUsed ? 'Simulation · ' : ''}Weighted hit coverage</span>
             <span>{Math.round(overallCoverage)}%</span>
           </div>
           <Progress value={overallCoverage} className="h-2 bg-zinc-800 border-0" />
@@ -810,7 +722,7 @@ export function AICoach({
                   <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
                     <span className="text-[10px] uppercase tracking-wider text-zinc-500">Next</span>
                     <span className="font-semibold text-zinc-100">
-                      {v3.nextPull.pull_mode === 'steady_state' ? 'Steady-state pull' : 'WOT pull'}
+                      {v3.nextPull.pull_mode === 'steady_state' ? 'Steady-state pull' : 'Acceleration pull'}
                     </span>
                   </div>
                   <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
@@ -836,7 +748,7 @@ export function AICoach({
               </>
             ) : (
               <span className="text-zinc-500">
-                Start a session and complete your first pull to generate AI insights.
+                No active recommendation. Review the recorded data and test limits.
               </span>
             )}
           </div>
@@ -891,7 +803,7 @@ export function AICoach({
                 <div>
                   <div className="text-[10px] uppercase tracking-wider text-zinc-500 mb-2">Model Uncertainty (Advanced)</div>
                   <ul className="space-y-1 text-xs text-zinc-400">
-                    <li>Cells needing more coverage (above threshold): {v3.convergence.cells_above_threshold}</li>
+                    <li>Cells above uncertainty threshold: {v3.convergence.cells_above_threshold}</li>
                     <li>Mean uncertainty: {v3.convergence.mean_uncertainty.toFixed(3)}</li>
                     {v3.nextPull && <li>Expected info gain: {v3.nextPull.expected_info_gain.toFixed(2)}</li>}
                   </ul>
@@ -974,7 +886,7 @@ export function AICoach({
         <Button
           type="button"
           className="w-full bg-orange-500 hover:bg-orange-600 text-white"
-          disabled={!applyRollback.canApply || applyRollback.status !== 'idle' || v3.isMaterializingRun}
+          disabled={!v3.canMaterialize || !applyRollback.canApply || applyRollback.status !== 'idle' || v3.isMaterializingRun}
           onClick={() => void handleApplyCorrections()}
         >
           {v3.isMaterializingRun
