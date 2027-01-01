@@ -37,6 +37,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 class PullType(Enum):
     """Classification of pull types."""
+
     WOT_SWEEP = "wot_sweep"
     PART_THROTTLE = "part_throttle"
     CRUISE = "cruise"
@@ -45,8 +46,9 @@ class PullType(Enum):
 
 class PullMode(Enum):
     """How the dyno should execute this pull."""
-    ACCELERATION = "acceleration"   # WOT or partial-throttle accel sweep
-    STEADY_STATE = "steady_state"   # RPM hold via eddy brake + throttle targeting MAP
+
+    ACCELERATION = "acceleration"  # WOT or partial-throttle accel sweep
+    STEADY_STATE = "steady_state"  # RPM hold via eddy brake + throttle targeting MAP
 
 
 # ---------------------------------------------------------------------------
@@ -55,6 +57,7 @@ class PullMode(Enum):
 @dataclass
 class PullRecommendation:
     """A single pull recommendation from the advisor."""
+
     rpm: float
     map_kpa: float
     gear: int = 3
@@ -71,6 +74,7 @@ class PullRecommendation:
 @dataclass
 class ConvergenceStatus:
     """Convergence status of the current session."""
+
     converged: bool
     max_uncertainty: float = 0.0
     mean_uncertainty: float = 0.0
@@ -192,7 +196,8 @@ class PullAdvisor:
 
         # Phase 1: WOT sweep across safe RPM range
         wot_rpms = [
-            r for r in self.surrogate.rpm_bins
+            r
+            for r in self.surrogate.rpm_bins
             if r <= self.constraints.maps.max_test_rpm
         ]
         # Select a representative subset if too many
@@ -203,16 +208,18 @@ class PullAdvisor:
         for rpm in wot_rpms:
             if len(sequence) >= max_pulls:
                 break
-            sequence.append(PullRecommendation(
-                rpm=float(rpm),
-                map_kpa=100.0,
-                gear=self._recommend_gear(float(rpm)),
-                pull_number=len(sequence) + 1,
-                pull_type=PullType.WOT_SWEEP,
-                pull_mode=PullMode.ACCELERATION,
-                reason=f"WOT sweep at {rpm:.0f} RPM",
-                throttle_pct=100.0,
-            ))
+            sequence.append(
+                PullRecommendation(
+                    rpm=float(rpm),
+                    map_kpa=100.0,
+                    gear=self._recommend_gear(float(rpm)),
+                    pull_number=len(sequence) + 1,
+                    pull_type=PullType.WOT_SWEEP,
+                    pull_mode=PullMode.ACCELERATION,
+                    reason=f"WOT sweep at {rpm:.0f} RPM",
+                    throttle_pct=100.0,
+                )
+            )
 
         # Phase 2: Fill remaining with highest-uncertainty cells
         remaining = max_pulls - len(sequence)
@@ -241,16 +248,18 @@ class PullAdvisor:
                     continue
 
                 pull_type = self._classify_pull(rpm, map_kpa)
-                sequence.append(PullRecommendation(
-                    rpm=rpm,
-                    map_kpa=map_kpa,
-                    gear=self._recommend_gear(rpm),
-                    pull_number=len(sequence) + 1,
-                    pull_type=pull_type,
-                    pull_mode=self._pull_mode_for_type(pull_type),
-                    reason=f"High uncertainty at {rpm:.0f}/{map_kpa:.0f}",
-                    throttle_pct=self._map_to_throttle(map_kpa),
-                ))
+                sequence.append(
+                    PullRecommendation(
+                        rpm=rpm,
+                        map_kpa=map_kpa,
+                        gear=self._recommend_gear(rpm),
+                        pull_number=len(sequence) + 1,
+                        pull_type=pull_type,
+                        pull_mode=self._pull_mode_for_type(pull_type),
+                        reason=f"High uncertainty at {rpm:.0f}/{map_kpa:.0f}",
+                        throttle_pct=self._map_to_throttle(map_kpa),
+                    )
+                )
                 weighted[idx] = 0.0
 
         return sequence
@@ -285,22 +294,32 @@ class PullAdvisor:
         above = int(np.count_nonzero(required & (~valid | (weighted >= threshold))))
         # Pruning, templating or smoothing can leave an apparently certain
         # model that disagrees with a cell or hides large within-cell variation.
-        disagrees = supported & (evidence.rms_error(pred.ve_map) >= min(MAX_RMSE, threshold))
+        disagrees = supported & (
+            evidence.rms_error(pred.ve_map) >= min(MAX_RMSE, threshold)
+        )
         reasons = []
         if evidence.simulation_used:
-            reasons.append("Simulation data present. Start a separate measured session.")
+            reasons.append(
+                "Simulation data present. Start a separate measured session."
+            )
         if not total:
             reasons.append("No testable cells on this grid.")
         if measured < MIN_PULLS:
             reasons.append(f"Need at least {MIN_PULLS} distinct recorded pulls.")
         if covered < total:
-            reasons.append(f"{total - covered} testable cells lack repeat measurements.")
+            reasons.append(
+                f"{total - covered} testable cells lack repeat measurements."
+            )
         if not self.surrogate.is_fitted or not valid.all():
             reasons.append("No valid fitted map.")
         if above:
-            reasons.append(f"{above} testable cells exceed or meet the uncertainty limit.")
+            reasons.append(
+                f"{above} testable cells exceed or meet the uncertainty limit."
+            )
         if np.any(disagrees & required):
-            reasons.append("Predictions disagree with logged values or the readings vary too much.")
+            reasons.append(
+                "Predictions disagree with logged values or the readings vary too much."
+            )
 
         converged = ready and not reasons
         estimate = None
@@ -338,7 +357,9 @@ class PullAdvisor:
         self._vetoed_points.append((rpm, map_kpa, reason))
         logger.info(
             "Operator vetoed point: RPM=%.0f MAP=%.0f (%s)",
-            rpm, map_kpa, reason or "no reason",
+            rpm,
+            map_kpa,
+            reason or "no reason",
         )
 
     # ------------------------------------------------------------------
@@ -367,12 +388,12 @@ class PullAdvisor:
     def _get_hit_count_penalty(self) -> NDArray[np.float64]:
         """
         Calculate penalty factor based on hit counts per cell.
-        
+
         Returns a penalty array (0.0 to 1.0) where:
         - 1.0 = no penalty (cell hasn't been hit much)
         - < 1.0 = penalty applied (cell has been hit many times)
         - 0.0 = cell has been hit excessively (effectively masked out)
-        
+
         This prevents over-sampling the same operating points.
         """
         hits = self.surrogate.evidence.hits
@@ -380,11 +401,16 @@ class PullAdvisor:
 
     def _testable_cells(self) -> NDArray[np.bool_]:
         # A veto suppresses recommendations. It never grants coverage.
-        return np.array([
-            [self.constraints.is_safe_to_test(float(r), float(k))[0]
-             for k in self.surrogate.map_bins]
-            for r in self.surrogate.rpm_bins
-        ], dtype=bool)
+        return np.array(
+            [
+                [
+                    self.constraints.is_safe_to_test(float(r), float(k))[0]
+                    for k in self.surrogate.map_bins
+                ]
+                for r in self.surrogate.rpm_bins
+            ],
+            dtype=bool,
+        )
 
     def _apply_masks(self, weighted: NDArray[np.float64]) -> NDArray[np.float64]:
         """Mask out vetoed and unsafe points."""
@@ -408,7 +434,7 @@ class PullAdvisor:
         """Find top-N alternative points (excluding the best)."""
         flat = masked.flatten()
         # Get indices of top values
-        top_indices = np.argsort(-flat, kind="stable")[1: top_n + 1]
+        top_indices = np.argsort(-flat, kind="stable")[1 : top_n + 1]
 
         alts: List[PullRecommendation] = []
         for flat_idx in top_indices:
@@ -418,15 +444,17 @@ class PullAdvisor:
             rpm = float(self.surrogate.rpm_bins[idx[0]])
             map_kpa = float(self.surrogate.map_bins[idx[1]])
             pt = self._classify_pull(rpm, map_kpa)
-            alts.append(PullRecommendation(
-                rpm=rpm,
-                map_kpa=map_kpa,
-                gear=self._recommend_gear(rpm),
-                pull_type=pt,
-                pull_mode=self._pull_mode_for_type(pt),
-                reason=f"Alternative at {rpm:.0f}/{map_kpa:.0f}",
-                throttle_pct=self._map_to_throttle(map_kpa),
-            ))
+            alts.append(
+                PullRecommendation(
+                    rpm=rpm,
+                    map_kpa=map_kpa,
+                    gear=self._recommend_gear(rpm),
+                    pull_type=pt,
+                    pull_mode=self._pull_mode_for_type(pt),
+                    reason=f"Alternative at {rpm:.0f}/{map_kpa:.0f}",
+                    throttle_pct=self._map_to_throttle(map_kpa),
+                )
+            )
 
         return alts
 

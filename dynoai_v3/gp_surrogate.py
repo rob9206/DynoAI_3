@@ -247,8 +247,12 @@ class VESurrogate:
     @staticmethod
     def _valid_sample(rpm, kpa, ve) -> bool:
         return bool(
-            np.isfinite(rpm) and rpm > 0 and np.isfinite(kpa) and kpa > 0
-            and np.isfinite(ve) and abs(ve - 85.0) <= _MAX_VE_DEVIATION
+            np.isfinite(rpm)
+            and rpm > 0
+            and np.isfinite(kpa)
+            and kpa > 0
+            and np.isfinite(ve)
+            and abs(ve - 85.0) <= _MAX_VE_DEVIATION
         )
 
     def add_observation(self, obs: Observation) -> None:
@@ -391,8 +395,13 @@ class VESurrogate:
         if self._stale:
             self._refit()
 
-        if not self.is_fitted or self._gp_model is None or (
-            self._backend == "sklearn" and getattr(self._gp_model, "alpha_", None) is None
+        if (
+            not self.is_fitted
+            or self._gp_model is None
+            or (
+                self._backend == "sklearn"
+                and getattr(self._gp_model, "alpha_", None) is None
+            )
         ):
             return PointPrediction(
                 ve_delta=0.0,
@@ -406,9 +415,15 @@ class VESurrogate:
 
         unc = float(std[0])
         index = self.evidence.cell(rpm, map_kpa)
-        conf = 20.0 if index is None else float(self.evidence.confidence(
-            uncertainty_to_confidence(unc), float(mean[0]), index
-        ))
+        conf = (
+            20.0
+            if index is None
+            else float(
+                self.evidence.confidence(
+                    uncertainty_to_confidence(unc), float(mean[0]), index
+                )
+            )
+        )
         return PointPrediction(
             ve_delta=float(mean[0]),
             uncertainty=unc,
@@ -622,7 +637,11 @@ class VESurrogate:
             "template_observation_count": self.template_observation_count,
             "gp_backend": self._backend,
             "measurement_support": self.evidence.to_dict(),
-            "seed_ve": self._seed_ve_table.tolist() if self._seed_ve_table is not None else None,
+            "seed_ve": (
+                self._seed_ve_table.tolist()
+                if self._seed_ve_table is not None
+                else None
+            ),
             "observations": [
                 {
                     "rpm": o.rpm,

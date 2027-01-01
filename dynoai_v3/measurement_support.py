@@ -4,6 +4,7 @@ Cells use the closest bin centre within the outer half-bin edges. Clamping a
 distant sample onto an edge would give that cell undeserved support. Samples
 may still inform the regression without qualifying as evidence on this grid.
 """
+
 from __future__ import annotations
 
 from hashlib import sha256
@@ -22,8 +23,10 @@ MAX_RMSE = 1.0
 def _index(bins: np.ndarray, value: float) -> int | None:
     if len(bins) == 1:
         return 0 if value == bins[0] else None
-    if (value < bins[0] - (bins[1] - bins[0]) / 2
-            or value > bins[-1] + (bins[-1] - bins[-2]) / 2):
+    if (
+        value < bins[0] - (bins[1] - bins[0]) / 2
+        or value > bins[-1] + (bins[-1] - bins[-2]) / 2
+    ):
         return None
     return int(np.argmin(np.abs(bins - value)))
 
@@ -79,7 +82,9 @@ class MeasurementSupport:
 
     def accept_batch(self, rows):
         """An exact replay of a file must not masquerade as another pull."""
-        samples = np.asarray([(o.rpm, o.map_kpa, o.ve_delta) for o in rows], dtype="<f8")
+        samples = np.asarray(
+            [(o.rpm, o.map_kpa, o.ve_delta) for o in rows], dtype="<f8"
+        )
         order = np.lexsort(samples.T)
         fingerprint = sha256(samples[order].tobytes()).hexdigest()
         if fingerprint in self.batches:

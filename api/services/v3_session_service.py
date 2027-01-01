@@ -25,7 +25,11 @@ import numpy as np
 
 from api.config import get_config
 from api.errors import APIError, ValidationError
-from dynoai.core.ve_math import AFRValidationError, calculate_ve_correction, correction_to_percentage
+from dynoai.core.ve_math import (
+    AFRValidationError,
+    calculate_ve_correction,
+    correction_to_percentage,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -128,7 +132,9 @@ def _target_afr_from_seed(session: Any, map_kpa: float) -> Optional[float]:
     val_arr = np.asarray(vals, dtype=np.float64)
     if key_arr.size == 0:
         return None
-    return float(np.interp(float(map_kpa), key_arr, val_arr, left=val_arr[0], right=val_arr[-1]))
+    return float(
+        np.interp(float(map_kpa), key_arr, val_arr, left=val_arr[0], right=val_arr[-1])
+    )
 
 
 def _iso_utc_now() -> str:
@@ -204,7 +210,9 @@ def _materialize_latest_run(session_id: str, session: Any) -> Dict[str, Any]:
         )
 
     if latest.get("source") != "import_corrections":
-        raise ValidationError("Only explicitly imported correction grids can be materialized")
+        raise ValidationError(
+            "Only explicitly imported correction grids can be materialized"
+        )
     correction_grid = latest.get("correction_grid")
     rpm_bins = latest.get("rpm_bins")
     map_bins = latest.get("map_bins")
@@ -480,7 +488,10 @@ def import_base_ve(
     _ensure_bins_match("MAP", session.surrogate.map_bins, map_bins_arr)
 
     ve_array = np.array(ve_table, dtype=np.float64)
-    if ve_array.shape != (rpm_bins_arr.size, map_bins_arr.size) or not np.isfinite(ve_array).all():
+    if (
+        ve_array.shape != (rpm_bins_arr.size, map_bins_arr.size)
+        or not np.isfinite(ve_array).all()
+    ):
         raise ValidationError("ve_table must be finite and match the session grid")
 
     # Replace any template observations with the imported base VE table.
@@ -515,7 +526,7 @@ def ingest_pull(
 ) -> Dict[str, Any]:
     """
     Ingest pull data and return result.
-    
+
     Accepts absolute VE or raw AFR with the corresponding base VE.
     An assumed base would turn a guess into measurement evidence.
     """
@@ -543,12 +554,12 @@ def ingest_pull(
     if ve is not None:
         # Trust provided Absolute VE (legacy/frontend-calculated)
         ve_arr = channel(ve, "ve")
-    
+
     elif afr is not None:
         # Calculate from AFR using Core Math
         afr_arr = channel(afr, "afr")
         count = len(afr_arr)
-        
+
         # Determine targets
         if target_afr is not None:
             target_arr = channel(target_afr, "target_afr")
@@ -556,7 +567,9 @@ def ingest_pull(
             # A generic AFR schedule cannot stand in for this calibration.
             targets = [_target_afr_from_seed(session, float(kpa)) for kpa in map_arr]
             if any(value is None for value in targets):
-                raise ValidationError("target_afr is required without calibration targets")
+                raise ValidationError(
+                    "target_afr is required without calibration targets"
+                )
             target_arr = channel(targets, "target_afr")
 
         if base_ve is None:
@@ -571,24 +584,25 @@ def ingest_pull(
             measured = float(afr_arr[i])
             target = float(target_arr[i])
             base = float(base_ve_arr[i])
-            
+
             # Use Core Math for calculation
             try:
                 correction = calculate_ve_correction(measured, target)
             except AFRValidationError as exc:
                 raise ValidationError(f"Invalid AFR at sample {i}") from exc
-            
+
             # Calculate New Absolute VE
             new_ve = base * correction
             ve_absolute_list.append(new_ve)
-            
+
         ve_arr = np.array(ve_absolute_list, dtype=np.float64)
-        
+
         logger.info(
-            "Calculated %d Absolute VE values from AFR (mean: %.2f%%)", 
-            count, np.mean(ve_arr)
+            "Calculated %d Absolute VE values from AFR (mean: %.2f%%)",
+            count,
+            np.mean(ve_arr),
         )
-        
+
     else:
         raise ValidationError("Either 've' or 'afr' data is required")
 
@@ -637,7 +651,10 @@ def import_corrections(
     _ensure_bins_match("MAP", session.surrogate.map_bins, map_bins_arr)
 
     corr_array = np.array(corrections, dtype=np.float64)
-    if corr_array.shape != (rpm_bins_arr.size, map_bins_arr.size) or not np.isfinite(corr_array).all():
+    if (
+        corr_array.shape != (rpm_bins_arr.size, map_bins_arr.size)
+        or not np.isfinite(corr_array).all()
+    ):
         raise ValidationError("corrections must be finite and match the session grid")
 
     # Cache imported grid for potential materialization/apply bridge.
@@ -1100,34 +1117,38 @@ def simulate_pull_realistic(
     # Use the new Math Integration path!
     # Instead of calculating VE here, we pass raw AFR + Target + Base VE.
     # formatting: extracting numpy arrays from dataframe/tables
-    
+
     afr_meas = df["AFR Meas F"].values.astype(np.float64)
     afr_target = df["AFR Target"].values.astype(np.float64)
-    
+
     # We need Base VE for every point. Look it up from wrong_ve_baseline.
     base_ve_values = []
     if wrong_ve_baseline is not None:
-         # Convert from fraction to percent 
-         base_ve_values = wrong_ve_baseline[r_idx, m_idx] * 100.0
+        # Convert from fraction to percent
+        base_ve_values = wrong_ve_baseline[r_idx, m_idx] * 100.0
     else:
-         # Fallback
-         base_ve_values = np.full(len(afr_meas), 85.0, dtype=np.float64)
-         
+        # Fallback
+        base_ve_values = np.full(len(afr_meas), 85.0, dtype=np.float64)
+
     logger.info(
         "Ingesting %d simulated points via AFR/BaseVE path. Mean Base VE: %.1f%%",
         len(afr_meas),
-        np.mean(base_ve_values) if len(base_ve_values) > 0 else 0.0
+        np.mean(base_ve_values) if len(base_ve_values) > 0 else 0.0,
     )
-    
+
     # DEBUG: Print sample of data
     if len(afr_meas) > 0:
-        logger.debug(f"DEBUG SAMPLE: AFR={afr_meas[:3]}, Target={afr_target[:3]}, BaseVE={base_ve_values[:3]}")
+        logger.debug(
+            f"DEBUG SAMPLE: AFR={afr_meas[:3]}, Target={afr_target[:3]}, BaseVE={base_ve_values[:3]}"
+        )
     else:
-        logger.warning("DEBUG: afr_meas is EMPTY! Simulator produced no valid AFR data.")
+        logger.warning(
+            "DEBUG: afr_meas is EMPTY! Simulator produced no valid AFR data."
+        )
 
-    # Call the PUBLIC service ingest_pull (not session.ingest_pull directly) 
+    # Call the PUBLIC service ingest_pull (not session.ingest_pull directly)
     # so it triggers the calculation logic we just added.
-    # Note: simulate_pull_realistic is inside v3_session_service, so we recurse 
+    # Note: simulate_pull_realistic is inside v3_session_service, so we recurse
     # to the top-level ingest_pull function defined in this module.
     result_dict = ingest_pull(
         session_id=session_id,
@@ -1138,7 +1159,7 @@ def simulate_pull_realistic(
         base_ve=base_ve_values.tolist(),
         simulated=True,
     )
-    
+
     # Unpack the dict result to match local variables expected below
     observations_added = result_dict["observations_added"]
     pull_number = result_dict["pull_number"]
@@ -1255,34 +1276,34 @@ def simulate_pull(
     # --- Generate Synthetic AFR Data ---
     # Instead of guessing VE directly, we'll generate Base VE + AFR Error
     # giving us a "measured AFR" that implies the VE correction.
-    
+
     # 1. Base VE (The "wrong" map we are correcting)
-    base_ve_arr = np.full(n_pts, 85.0) # Simplified base map
-    
+    base_ve_arr = np.full(n_pts, 85.0)  # Simplified base map
+
     # Add some shape to base VE based on RPM/MAP so it's not flat
     ve_shape = (rpm_arr - 2000) / 4000 * 10 + (map_arr - 30) / 70 * 20
     base_ve_arr += ve_shape
-    
+
     # 2. Target AFR (Rich at high load, Lean at cruise)
     # Simple logic: 13.0 at 100kPa, 14.7 at 30kPa
     target_afr_arr = 14.7 - (map_arr - 30) / 70 * 1.7
-    
+
     # 3. Measured AFR
     # Apply a random "error" to the target.
     # e.g. Error = 1.05 means running 5% lean (AFR = Target * 1.05)
     # which implies Actual VE is HIGHER than Base VE (needs fuel added)
-    # Wait: correction = Measured / Target. 
+    # Wait: correction = Measured / Target.
     # If Measured > Target (Lean), Correction > 1.0, VE increases. Correct.
-    
-    noise = rng.randn(n_pts) * 0.05 # +/- 5% random noise
-    true_correction = 1.0 + noise 
-    
+
+    noise = rng.randn(n_pts) * 0.05  # +/- 5% random noise
+    true_correction = 1.0 + noise
+
     # Drift: simulate a systematic lean spot
     drift = 0.05 * np.sin(rpm_arr / 1000)
     true_correction += drift
-    
+
     measured_afr_arr = target_afr_arr * true_correction
-    
+
     # Ingest using the new Math Path
     result_dict = ingest_pull(
         session_id=session_id,
@@ -1313,6 +1334,6 @@ def simulate_pull(
         "afr_metrics": {
             "max_afr_error": float(np.max(np.abs(measured_afr_arr - target_afr_arr))),
             "mean_afr_error": float(np.mean(np.abs(measured_afr_arr - target_afr_arr))),
-            "data_points": n_pts
-        }
+            "data_points": n_pts,
+        },
     }

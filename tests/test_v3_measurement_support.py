@@ -13,10 +13,15 @@ from dynoai_v3.template_library import HardwareConfig
 @pytest.fixture
 def session(tmp_path):
     config = HardwareConfig(
-        engine_family="m8_114", displacement_ci=114, cam_spec="stock", exhaust_type="stock",
+        engine_family="m8_114",
+        displacement_ci=114,
+        cam_spec="stock",
+        exhaust_type="stock",
     )
     s = TuningSession(
-        config, templates_dir=tmp_path / "templates", constraints_dir=tmp_path / "limits",
+        config,
+        templates_dir=tmp_path / "templates",
+        constraints_dir=tmp_path / "limits",
         calibration_library_dir=tmp_path / "library",
     )
     s.initialize(skip_template_seed=True)
@@ -39,8 +44,11 @@ def sweep(s):
 def grid(s, offset=0.0):
     model = s.surrogate
     r, k = np.meshgrid(model.rpm_bins, model.map_bins, indexing="ij")
-    return (np.repeat(r, 2), np.repeat(k, 2),
-            np.linspace(95.0, 95.01, r.size * 2) + offset)
+    return (
+        np.repeat(r, 2),
+        np.repeat(k, 2),
+        np.linspace(95.0, 95.01, r.size * 2) + offset,
+    )
 
 
 def test_low_variance_sweep_cannot_finish_map(session):
@@ -108,7 +116,9 @@ def test_duplicates_invalid_and_off_grid_do_not_invent_coverage(session):
         assert replay.pull_number == 1 and not replay.observations_added
     with pytest.raises(ValueError):
         session.ingest_pull(r[:-1], k, v)
-    rejected = session.ingest_pull([np.inf, 3000, 0, 3000], [60, 60, 60, np.nan], [95, 500, 95, 95])
+    rejected = session.ingest_pull(
+        [np.inf, 3000, 0, 3000], [60, 60, 60, np.nan], [95, 500, 95, 95]
+    )
     assert rejected.pull_number == 1 and rejected.observations_added == 0
     off = session.ingest_pull([7000, 3000], [60, 200], [95, 95])
     assert off.convergence.measured_pulls == 1
@@ -119,7 +129,9 @@ def test_duplicates_invalid_and_off_grid_do_not_invent_coverage(session):
 def test_disagreement_after_pruning_blocks_false_completion(session):
     session.ingest_pull(*grid(session, -8))
     cs = session.ingest_pull(*grid(session)).convergence
-    assert cs.coverage_ready and not cs.converged and cs.estimated_pulls_remaining is None
+    assert (
+        cs.coverage_ready and not cs.converged and cs.estimated_pulls_remaining is None
+    )
     assert session.surrogate.predict_full_map().confidence_map.max() <= 60
 
 
@@ -188,14 +200,22 @@ def test_afr_needs_aligned_base_and_finite_channels(session, service):
     sid = session.session_id
     for base in (None, [95], [95, np.nan], [95, -1]):
         with pytest.raises(service.ValidationError):
-            service.ingest_pull(sid, [3000, 3500], [60, 70], afr=[14, 14], base_ve=base, target_afr=[14, 14])
+            service.ingest_pull(
+                sid,
+                [3000, 3500],
+                [60, 70],
+                afr=[14, 14],
+                base_ve=base,
+                target_afr=[14, 14],
+            )
     with pytest.raises(service.ValidationError):
         service.ingest_pull(sid, [3000], [60], afr=[14], base_ve=[95])
     with pytest.raises(service.ValidationError):
         service.ingest_pull(sid, [3000], [60], afr=[100], base_ve=[95], target_afr=[14])
     assert session.surrogate.observation_count == 0
-    run = service.ingest_pull(sid, [3000, 3500], [60, 70], afr=[14, 14],
-                              target_afr=[14, 14], base_ve=[95, 96])
+    run = service.ingest_pull(
+        sid, [3000, 3500], [60, 70], afr=[14, 14], target_afr=[14, 14], base_ve=[95, 96]
+    )
     assert run["observations_added"] == 2
     assert run["convergence"]["measured_pulls"] == 1
 
@@ -203,6 +223,7 @@ def test_afr_needs_aligned_base_and_finite_channels(session, service):
 @pytest.fixture
 def session_client(session, service):
     from flask import Flask
+
     from api.errors import register_error_handlers
     from api.routes.v3_session import v3_session_bp
 
@@ -231,17 +252,27 @@ def test_flask_incomplete_stale_and_current_predictions(session, session_client)
     client, url = session_client
     for offset in (0.0, 0.02):
         r, k, v = grid(session, offset)
-        response = client.post(url + "/pull", json={"rpm": r.tolist(), "map_kpa": k.tolist(), "ve": v.tolist()})
+        response = client.post(
+            url + "/pull",
+            json={"rpm": r.tolist(), "map_kpa": k.tolist(), "ve": v.tolist()},
+        )
         assert response.status_code == 200
         status = client.get(url + "/convergence").get_json()
         assert status == response.get_json()["convergence"]
         assert not status["simulation_used"] and status["minimum_hits"] == 3
         data = client.get(url + "/uncertainty").get_json()
         if offset == 0:
-            assert not status["coverage_ready"] and status["estimated_pulls_remaining"] is None
+            assert (
+                not status["coverage_ready"]
+                and status["estimated_pulls_remaining"] is None
+            )
             stale = {"ve_table_front": data["ve_map"]}
             assert client.post(url + "/finalize", json=stale).status_code in (400, 422)
-    assert status["coverage_ready"] and status["converged"] and status["measured_pulls"] == 2
+    assert (
+        status["coverage_ready"]
+        and status["converged"]
+        and status["measured_pulls"] == 2
+    )
     assert np.all(data["supported_mask"]) and np.min(data["hit_count_map"]) == 4
     assert client.get(url + "/next-pull").get_json() is None
     assert client.post(url + "/finalize", json=stale).status_code in (400, 422)

@@ -27,11 +27,11 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 from numpy.typing import NDArray
 
+from .calibration_library import CalibrationLibrary, CalibrationMatch
 from .gp_surrogate import VESurrogate
 from .grid_config import GridConfig
 from .physics_constraints import PhysicsConstraints
-from .pull_advisor import PullAdvisor, PullRecommendation, ConvergenceStatus
-from .calibration_library import CalibrationLibrary, CalibrationMatch
+from .pull_advisor import ConvergenceStatus, PullAdvisor, PullRecommendation
 from .template_library import HardwareConfig, TemplateLibrary, TemplateMatch
 
 logger = logging.getLogger(__name__)
@@ -53,6 +53,7 @@ class SessionState(Enum):
 @dataclass
 class SessionInit:
     """Result of session initialization (Phase 1)."""
+
     session_id: str
     engine_family: str
     initial_plan: List[PullRecommendation]
@@ -66,6 +67,7 @@ class SessionInit:
 @dataclass
 class PullResult:
     """Result of ingesting a single pull (Phase 2)."""
+
     pull_number: int
     observations_added: int
     convergence: Optional[ConvergenceStatus] = None
@@ -75,6 +77,7 @@ class PullResult:
 @dataclass
 class FinalResult:
     """Result of session finalization (Phase 3)."""
+
     template_id: str
     total_pulls: int
     session_id: str = ""
@@ -86,6 +89,7 @@ class FinalResult:
 # ---------------------------------------------------------------------------
 def _session_locked(method):
     """Keep ingestion and the final check-and-save atomic within one session."""
+
     @wraps(method)
     def locked(self, *args, **kwargs):
         with self._lock:
@@ -128,7 +132,9 @@ class TuningSession:
             calibration_library_dir or "data/calibration_library"
         )
         self._calibration_top_n = max(int(calibration_top_n), 1)
-        self._calibration_min_similarity = max(0.0, min(float(calibration_min_similarity), 1.0))
+        self._calibration_min_similarity = max(
+            0.0, min(float(calibration_min_similarity), 1.0)
+        )
         self._calibration_min_matches = max(int(calibration_min_matches), 1)
 
         # Initialize physics constraints
@@ -157,7 +163,8 @@ class TuningSession:
 
         logger.info(
             "TuningSession created: %s (family=%s)",
-            self.session_id, config.engine_family,
+            self.session_id,
+            config.engine_family,
         )
 
     # ------------------------------------------------------------------
@@ -212,7 +219,10 @@ class TuningSession:
                     )
                     self._calibration_matches = []
         except Exception as exc:
-            logger.warning("Calibration library unavailable; continuing without blend seed: %s", exc)
+            logger.warning(
+                "Calibration library unavailable; continuing without blend seed: %s",
+                exc,
+            )
             self._calibration_lib = None
             self._calibration_matches = []
 
@@ -276,13 +286,17 @@ class TuningSession:
             {
                 "calibration_id": match.calibration_id,
                 "similarity_score": float(match.similarity_score),
-                "source_file_name": str(match.entry.metadata.get("source_file_name", "")),
+                "source_file_name": str(
+                    match.entry.metadata.get("source_file_name", "")
+                ),
                 "source_identity": str(match.entry.metadata.get("source_identity", "")),
             }
             for match in self._calibration_matches
         ]
         calibration_seed_payload["used"] = seeded_from_calibration
-        calibration_seed_payload["seeded_afr_targets_count"] = len(self._seed_afr_targets)
+        calibration_seed_payload["seeded_afr_targets_count"] = len(
+            self._seed_afr_targets
+        )
 
         if (
             not skip_template_seed
@@ -301,7 +315,9 @@ class TuningSession:
             if ve_key is not None:
                 template_ve = np.array(cal[ve_key], dtype=np.float64)
                 self.surrogate.seed_from_template(
-                    template_ve, rpm_bins, map_bins,
+                    template_ve,
+                    rpm_bins,
+                    map_bins,
                 )
                 self._seed_source = "template"
                 logger.info(
@@ -373,19 +389,19 @@ class TuningSession:
             self._latest_corrections = None
 
         # Update convergence
-        self._convergence = (
-            self.advisor.check_convergence() if self.advisor else None
-        )
+        self._convergence = self.advisor.check_convergence() if self.advisor else None
 
         # Get next suggestion
         next_rec = (
             self.advisor.suggest_next_pull()
-            if self.advisor and not self.converged else None
+            if self.advisor and not self.converged
+            else None
         )
 
         logger.info(
             "Pull #%d ingested: %d observations added",
-            self._pull_count, n_added,
+            self._pull_count,
+            n_added,
         )
 
         return PullResult(
@@ -427,7 +443,10 @@ class TuningSession:
         if self.state != SessionState.IN_PROGRESS:
             raise ValueError("Finalization requires an active session")
         table = np.asarray(ve_table_front, dtype=np.float64)
-        if table.shape != self.surrogate.evidence.hits.shape or not np.isfinite(table).all():
+        if (
+            table.shape != self.surrogate.evidence.hits.shape
+            or not np.isfinite(table).all()
+        ):
             raise ValueError("VE table must be finite and match the session grid")
         if not manual_template:
             # Recompute at save time even if the dashboard reported success.
@@ -435,7 +454,9 @@ class TuningSession:
                 raise ValueError("Measurement coverage or model checks are incomplete")
             current = self.surrogate.predict_full_map().ve_map
             if not np.allclose(table, current, rtol=0, atol=1e-6):
-                raise ValueError("Map has changed. Refresh and review the latest prediction")
+                raise ValueError(
+                    "Map has changed. Refresh and review the latest prediction"
+                )
             table = current
 
         calibration = {"ve_table_front": table.tolist()}
@@ -452,7 +473,9 @@ class TuningSession:
 
         logger.info(
             "Session %s finalized: %d pulls, template %s stored",
-            self.session_id, self._pull_count, template_id,
+            self.session_id,
+            self._pull_count,
+            template_id,
         )
 
         return FinalResult(
@@ -468,10 +491,7 @@ class TuningSession:
     @property
     def converged(self) -> bool:
         """Whether the session has converged."""
-        return (
-            self._convergence is not None
-            and self._convergence.converged
-        )
+        return self._convergence is not None and self._convergence.converged
 
     def get_status(self) -> Dict[str, Any]:
         """Get current session status for UI display."""
@@ -483,8 +503,6 @@ class TuningSession:
             "converged": self.converged,
             "elapsed_s": time.time() - self._start_time,
             "template_match": (
-                self._template_match.template_id
-                if self._template_match
-                else None
+                self._template_match.template_id if self._template_match else None
             ),
         }
