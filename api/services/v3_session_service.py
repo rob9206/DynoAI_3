@@ -25,11 +25,7 @@ import numpy as np
 
 from api.config import get_config
 from api.errors import APIError, ValidationError
-from dynoai.core.ve_math import (
-    AFRValidationError,
-    calculate_ve_correction,
-    correction_to_percentage,
-)
+from dynoai.core.ve_math import AFRValidationError, calculate_ve_correction
 
 logger = logging.getLogger(__name__)
 
@@ -711,7 +707,7 @@ def materialize_run(session_id: str) -> Dict[str, Any]:
     return _materialize_latest_run(session_id, session)
 
 
-def suggest_next_pull(session_id: str) -> Optional[Dict[str, Any]]:
+def suggest_next_pull(session_id: str) -> dict[str, Any] | None:
     """Get the advisor's next pull recommendation."""
     session = _get_session(session_id)
     if session.advisor is None:
@@ -752,13 +748,14 @@ def get_uncertainty_map(session_id: str) -> Dict[str, Any]:
         raise RuntimeError("Session not initialized")
     pred = session.surrogate.predict_full_map()
     evidence = session.surrogate.evidence
-    errors = evidence.rms_error(pred.ve_map)
+    errors = np.asarray(evidence.rms_error(pred.ve_map), dtype=object)
+    errors[evidence.hits == 0] = None
     return {
         "ve_map": pred.ve_map.tolist(),
         "uncertainty_map": pred.uncertainty_map.tolist(),
         "confidence_map": pred.confidence_map.tolist(),
         "hit_count_map": evidence.hits.tolist(),
-        "logged_rmse_map": np.where(evidence.hits > 0, errors, None).tolist(),
+        "logged_rmse_map": errors.tolist(),
         "supported_mask": evidence.supported.tolist(),
         "simulation_used": evidence.simulation_used,
         "predict_time_ms": pred.predict_time_ms,
@@ -1122,7 +1119,7 @@ def simulate_pull_realistic(
     afr_target = df["AFR Target"].values.astype(np.float64)
 
     # We need Base VE for every point. Look it up from wrong_ve_baseline.
-    base_ve_values = []
+    base_ve_values: np.ndarray
     if wrong_ve_baseline is not None:
         # Convert from fraction to percent
         base_ve_values = wrong_ve_baseline[r_idx, m_idx] * 100.0

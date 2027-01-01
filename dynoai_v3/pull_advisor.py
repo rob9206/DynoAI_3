@@ -20,7 +20,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import List, Optional, Tuple
+from typing import List, Tuple
 
 import numpy as np
 from numpy.typing import NDArray
@@ -80,7 +80,7 @@ class ConvergenceStatus:
     mean_uncertainty: float = 0.0
     cells_above_threshold: int = 0
     total_cells: int = 0
-    estimated_pulls_remaining: Optional[int] = None
+    estimated_pulls_remaining: int | None = None
     observed_cells: int = 0
     supported_cells: int = 0
     required_cells: int = 0
@@ -90,7 +90,7 @@ class ConvergenceStatus:
     minimum_hits: int = MIN_HITS
     coverage_ready: bool = False
     simulation_used: bool = False
-    blocked_reasons: List[str] = field(default_factory=list)
+    blocked_reasons: list[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -123,7 +123,7 @@ class PullAdvisor:
     # ------------------------------------------------------------------
     # Next pull suggestion
     # ------------------------------------------------------------------
-    def suggest_next_pull(self) -> Optional[PullRecommendation]:
+    def suggest_next_pull(self) -> PullRecommendation | None:
         """
         Return the recommended next operating point.
 
