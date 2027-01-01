@@ -218,7 +218,7 @@ class TestGPSurrogate:
             s.add_observation(Observation(rpm=rpm, map_kpa=100, ve_delta=95.0))
         pred = s.predict(3500, 100)
         assert pred.uncertainty < 1.0
-        assert pred.confidence > 80
+        assert pred.confidence == 60  # Low uncertainty, but no repeat pull.
 
     def test_prediction_far_from_data(self):
         """Predictions far from data have high uncertainty."""
@@ -624,6 +624,7 @@ class TestSessionOrchestrator:
             final_ve = _synthetic_ve_table()
             final = session.finalize(
                 ve_table_front=final_ve,
+                manual_template=True,  # Independent fixture, not a GP prediction.
                 operator="test_operator",
             )
             assert final.template_id
@@ -978,6 +979,7 @@ class TestEndToEnd:
             final_ve = _synthetic_ve_table()
             result1 = session1.finalize(
                 ve_table_front=final_ve,
+                manual_template=True,  # Independent fixture, not a GP prediction.
                 operator="robbie",
             )
             assert result1.total_pulls == 10

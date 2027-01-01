@@ -61,7 +61,18 @@ export interface ConvergenceStatus {
   mean_uncertainty: number;
   cells_above_threshold: number;
   total_cells: number;
-  estimated_pulls_remaining: number;
+  estimated_pulls_remaining: number | null;
+  /** Older servers omit evidence fields. Missing evidence must never enable finalization. */
+  simulation_used?: boolean;
+  observed_cells?: number;
+  supported_cells?: number;
+  required_cells?: number;
+  supported_required_cells?: number;
+  measured_pulls?: number;
+  minimum_pulls?: number;
+  minimum_hits?: number;
+  coverage_ready?: boolean;
+  blocked_reasons?: string[];
 }
 
 export interface TemplateMatchInfo {
@@ -129,6 +140,10 @@ export interface UncertaintyMapResult {
   ve_map: number[][];
   uncertainty_map: number[][];
   confidence_map: number[][];
+  simulation_used?: boolean;
+  hit_count_map?: number[][];
+  logged_rmse_map?: (number | null)[][];
+  supported_mask?: boolean[][];
   predict_time_ms: number;
   rpm_bins: number[];
   map_bins: number[];
@@ -151,6 +166,7 @@ export interface TemplateListResult {
 }
 
 export interface PullData {
+  simulated?: boolean;
   rpm: number[];
   map_kpa: number[];
   ve?: number[];
@@ -323,8 +339,8 @@ export async function importCorrections(
 
 export async function suggestNextPull(
   sessionId: string
-): Promise<PullRecommendation> {
-  const response = await api.get<PullRecommendation>(
+): Promise<PullRecommendation | null> {
+  const response = await api.get<PullRecommendation | null>(
     `/api/v3/session/${encodePathSegment(sessionId)}/next-pull`
   );
   return response.data;
